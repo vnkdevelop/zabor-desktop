@@ -6,3 +6,21 @@
 *.ico binary
 *.icns binary
 *.png binary
+*.wav binary
+*.mp3 binary
+*.ogg binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.exe binary
+*.dll binary
+*.woff2 binary
+*.ttf binary
+/rust/crates/zabor-native/assets/catalogs/*.json -text whitespace=cr-at-eol
+/licenses/native/texts/** -text
+/licenses/native/*.json -text
+*.sh text eol=lf
+Dockerfile* text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.bat text eol=crlf

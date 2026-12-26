@@ -1,0 +1,8 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ZABOR",
+  "version": "4.0.0",
+  "identifier": "com.zabor.hybrid",
+  "build": { "frontendDist": "../dist/hybrid-standard" },
+  "bundle": { "active": false, "createUpdaterArtifacts": false }
+}

@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel
+        type: choice
+        options:
+          - beta
+          - stable
+        default: beta
+      publish_release:
+        description: Publish GitHub Release on tag push
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust -> target
+            src-tauri -> target
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            rust/target/onnxruntime-win-x64-1.31.1
+            rust/target/libclang-win-x64-18.1.1
+            rust/target/rnnoise-4ac81c5c
+            rust/target/webrtc-win-x64-a545de4
+          key: native-deps-win-x64-v1-${{ hashFiles('scripts/native/prepare-*.cjs') }}
+
+      - run: npm ci
+      - run: node scripts/native/prepare-onnx.cjs
+      - run: node scripts/native/prepare-libclang.cjs
+      - run: node scripts/native/prepare-rnnoise.cjs
+      - run: node scripts/native/prepare-webrtc.cjs
+      - run: npm run typecheck
+      - run: npm run hybrid:standard:check
+      - run: npm run hybrid:account:check
+      - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked
+
+  release:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust -> target
+            src-tauri -> target
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            rust/target/onnxruntime-win-x64-1.31.1
+            rust/target/libclang-win-x64-18.1.1
+            rust/target/rnnoise-4ac81c5c
+            rust/target/webrtc-win-x64-a545de4
+          key: native-deps-win-x64-v1-${{ hashFiles('scripts/native/prepare-*.cjs') }}
+
+      - name: Resolve release channel
+        id: meta
+        shell: pwsh
+        run: |
+          $inputChannel = "${{ inputs.channel }}"
+          $ref = "${{ github.ref }}"
+          if ($inputChannel -eq "beta" -or $inputChannel -eq "stable") {
+            $channel = $inputChannel
+          } elseif ($ref -like "*-beta*") {
+            $channel = "beta"
+          } else {
+            $channel = "stable"
+          }
+          "channel=$channel" >> $env:GITHUB_OUTPUT
+          "is_tag=$($ref.StartsWith('refs/tags/v').ToString().ToLower())" >> $env:GITHUB_OUTPUT
+
+      - name: Enforce stable approval gate
+        if: steps.meta.outputs.channel == 'stable'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "client-release-approval.json")) {
+            Write-Error "Missing client-release-approval.json for stable release"
+            exit 1
+          }
+
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          $nsisDir = "C:\Program Files (x86)\NSIS"
+          if (-not (Test-Path "$nsisDir\makensis.exe")) {
+            choco install nsis -y
+          }
+          if (-not (Test-Path "$nsisDir\makensis.exe")) {
+            Write-Error "NSIS makensis.exe was not found after install"
+            exit 1
+          }
+          "$nsisDir" >> $env:GITHUB_PATH
+
+      - run: npm ci
+      - run: node scripts/native/prepare-onnx.cjs
+      - run: node scripts/native/prepare-libclang.cjs
+      - run: node scripts/native/prepare-rnnoise.cjs
+      - run: node scripts/native/prepare-webrtc.cjs
+
+      - name: Build installer and release assets
+        shell: pwsh
+        env:
+          CI: "true"
+          ZABOR_CLIENT_CHANNEL: official
+          ZABOR_CLIENT_SECRET: ${{ secrets.ZABOR_CLIENT_SECRET }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "release/ci" | Out-Null
+          npm run hybrid:build
+          Copy-Item "release/hybrid/*" "release/ci/" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zabor-desktop-${{ steps.meta.outputs.channel }}
+          path: release/ci/*
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.is_tag == 'true' && inputs.publish_release != false
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: |
+          $assets = Get-ChildItem "release/ci" -File | ForEach-Object { $_.FullName }
+          $argsList = @("release", "create", $env:TAG) + $assets + @("--title", $env:TAG, "--generate-notes")
+          if ($env:CHANNEL -eq "beta") {
+            $argsList += "--prerelease"
+          }
+          & gh @argsList

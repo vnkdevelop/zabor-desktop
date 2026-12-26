@@ -1,0 +1,73 @@
+[package]
+name = "zabor-hybrid-prototype"
+version = "0.1.0"
+workspace = "../rust"
+edition.workspace = true
+rust-version = "1.92"
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "zabor-hybrid-prototype"
+path = "src/main.rs"
+
+[[bin]]
+name = "zabor-hybrid-private"
+path = "src/main.rs"
+required-features = ["account-bridge", "neural-dsp"]
+
+[[bin]]
+name = "zabor-hybrid"
+path = "src/main.rs"
+required-features = ["hybrid-standard"]
+
+[[bin]]
+name = "zabor-hybrid-updater"
+path = "src/bin/zabor-hybrid-updater.rs"
+required-features = ["hybrid-standard"]
+
+[[bin]]
+name = "zabor-hybrid-media-bench"
+path = "src/bin/zabor-hybrid-media-bench.rs"
+required-features = ["media-bench"]
+
+[[bin]]
+name = "zabor-hybrid-device-probe"
+path = "src/bin/zabor-hybrid-device-probe.rs"
+required-features = ["device-probe"]
+
+[[bin]]
+name = "zabor-hybrid-account-acceptance"
+path = "src/bin/zabor-hybrid-account-acceptance.rs"
+required-features = ["account-bridge"]
+
+[features]
+media-bench = ["dep:futures-util"]
+device-probe = ["dep:futures-util", "dep:tokio-util"]
+receiver-probe = ["media-bench", "dep:tokio-util"]
+account-bridge = ["dep:tokio-util", "dep:zeroize"]
+neural-dsp = ["zabor-native/neural-dsp"]
+hybrid-standard = ["account-bridge", "neural-dsp", "zabor-native/hybrid-standard"]
+
+[dependencies]
+tauri = { version = "=2.12.5", default-features = false, features = ["wry", "custom-protocol"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tempfile = "3"
+zabor-native = { path = "../rust/crates/zabor-native", default-features = false, features = ["native-media"] }
+libwebrtc = "=0.4.0"
+futures-util = { version = "0.3", optional = true }
+tokio-util = { version = "0.7", optional = true }
+zeroize = { version = "1", features = ["serde"], optional = true }
+uuid = { version = "1", features = ["v4"] }
+zabor-input = { path = "../rust/crates/zabor-input" }
+
+[target.'cfg(windows)'.dependencies]
+zabor-desktop-platform = { path = "../rust/crates/zabor-desktop-platform" }
+
+[build-dependencies]
+tauri-build = { version = "=2.7.4", default-features = false }
+
+[lints]
+workspace = true

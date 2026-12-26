@@ -1,4 +1,22 @@
 {
+  "bugReport": {
+    "tooltip": "сообщить об ошибке",
+    "title": "отчёт об ошибке",
+    "description": "логи хранятся только на вашем компьютере и не отправляются автоматически. при нажатии «отправить логи» последние записи отправятся разработчику без сообщений, паролей, токенов, ключей и заголовков окон.",
+    "notePlaceholder": "коротко опишите проблему (необязательно)",
+    "saveLogs": "сохранить логи",
+    "sendLogs": "отправить логи",
+    "sending": "отправка...",
+    "saved": "логи сохранены",
+    "sent": "отчёт отправлен, спасибо!",
+    "sentWithNumber": "отчёт #{{number}} отправлен, спасибо!",
+    "rateLimited": "слишком много отчётов, попробуйте позже",
+    "disabled": "отправка на сервере не настроена — можно сохранить логи локально",
+    "upstreamFailed": "сервер не смог доставить отчёт в github — можно сохранить логи локально",
+    "sendFailed": "не удалось отправить логи — попробуйте сохранить их локально",
+    "readyToSend": "файл логов сохранён и папка открыта — прикрепите его и отправьте разработчику",
+    "failed": "не удалось сохранить логи"
+  },
   "settings": {
     "title": "настройки",
     "tabs": {
@@ -15,6 +33,8 @@
       "minimizeToTrayDesc": "при нажатии на крестик приложение свернётся, а не закроется",
       "language": "язык приложения",
       "languageDesc": "выберите основной язык интерфейса",
+      "languageRussian": "русский",
+      "languageEnglish": "english",
       "updates": "обновления приложения",
       "currentVersion": "текущая версия",
       "checkUpdates": "проверить обновления",
@@ -72,7 +92,13 @@
       "ultraLowLatency": "ультранизкая задержка",
       "ultraLowLatencyDesc": "минимально возможная задержка голоса без тяжёлых фильтров и обработок.",
       "ultraLowLatencyActive": "активен режим ультранизкой задержки",
-      "ultraLowLatencyActiveDesc": "нейросети и буферы ожидания отключены для минимальной задержки"
+      "ultraLowLatencyActiveDesc": "нейросети и буферы ожидания отключены для минимальной задержки",
+      "transportDc": "канал данных",
+      "transportRtp": "rtp (резерв)",
+      "wasapiPeriod": "период wasapi",
+      "rawMode": "raw",
+      "mmcssActive": "mmcss",
+      "cpuFallback": "упрощённый байпас"
     },
     "privacy": {
       "newPassword": "новый пароль",
@@ -100,6 +126,22 @@
       "newPasswordValue": "новый пароль:",
       "showPassword": "показать пароль",
       "hidePassword": "скрыть пароль"
+    },
+    "account": {
+      "editProfile": "профиль",
+      "copyLogin": "скопировать логин",
+      "loginCopied": "скопировано!",
+      "security": "безопасность",
+      "passwordLabel": "пароль",
+      "passwordDesc": "обновите пароль для входа в аккаунт",
+      "changePasswordBtn": "изменить",
+      "sessionLabel": "текущая сессия",
+      "sessionDesc": "выйти из аккаунта на этом устройстве",
+      "logoutBtn": "выйти",
+      "dangerZone": "опасная зона",
+      "deleteAccountLabel": "удалить аккаунт",
+      "deleteAccountDesc": "навсегда удалить профиль, друзей и каналы",
+      "deleteAccountBtn": "удалить"
     }
   },
   "presence": {
@@ -116,6 +158,8 @@
     "lastSeenDate": "был(а) в сети {{date}}"
   },
   "chat": {
+    "storageFailed": "не удалось открыть или сохранить переписку",
+    "keyChanged": "ключ шифрования собеседника изменился. сообщения не принимаются",
     "empty": "сообщений пока нет",
     "connected": "на связи",
     "connecting": "подключение...",
@@ -138,6 +182,12 @@
     "openFile": "открыть файл",
     "copy": "копировать",
     "clearFile": "очистить файл",
+    "clearChat": "очистить чат",
+    "clearChatTitle": "очистить чат?",
+    "clearChatHint": "сообщения и кэш файлов будут удалены у вас и у собеседника",
+    "clearChatConfirm": "очистить",
+    "imagePreview": "просмотр изображения",
+    "more": "ещё",
     "deleteMessage": "удалить сообщение",
     "delivery": {
       "pending": "ожидает",
@@ -159,8 +209,36 @@
     },
     "encryption": "шифрование",
     "information": "информация о чате",
-    "retentionHint": "чаты очищаются каждые 14 дней",
+    "retentionHint": "чат очищается 1-го числа каждого месяца в 00:00 по UTC",
+    "retentionNext": "ближайшая очистка: {{time}}",
     "encryptionHint": "защищено сквозным шифрованием",
+    "collapsePreview": "свернуть предпросмотр",
+    "expandPreview": "развернуть предпросмотр",
+    "keyTitle": "ключ шифрования",
+    "keyOwn": "ваш ключ",
+    "keyFriend": "ключ собеседника",
+    "keyButton": "показать ключ шифрования",
+    "keyDetails": "подробнее",
+    "keyCode": "код",
+    "keyFingerprint": "sha-256",
+    "keyCopy": "копировать",
+    "keyWas": "было",
+    "keyNow": "стало",
+    "keyRePin": "принять новый ключ",
+    "keyChangedBanner": "ключ шифрования собеседника изменился. проверьте отпечаток и подтвердите пере-привязку",
+    "keyUnavailable": "ключ ещё не опубликован",
+    "offlineRecipientUnsupported": "получатель не поддерживает офлайн-доставку",
+    "fileUnavailableSenderOffline": "файл недоступен — отправитель вышел",
+    "errors": {
+      "storageLocked": "хранилище чата занято другим процессом",
+      "storageFull": "недостаточно места для чата",
+      "storageCorrupt": "хранилище чата повреждено",
+      "keyChanged": "ключ шифрования собеседника изменился",
+      "epochMismatch": "месяц переписки устарел",
+      "protocolIncompatible": "версия протокола чата несовместима",
+      "offlineQueueFull": "очередь офлайн-сообщений переполнена",
+      "offlineRecipientUnsupported": "получатель не поддерживает офлайн-доставку"
+    },
     "routeP2p": "прямое p2p-соединение",
     "routeTurn": "защищённый turn-шлюз",
     "routeRelay": "серверная доставка (текст)",
@@ -187,7 +265,36 @@
     "refreshCaptcha": "обновить",
     "stepLogin": "логин",
     "stepConfirm": "подтверждение",
-    "stepSetup": "профиль"
+    "stepSetup": "профиль",
+    "tabLogin": "вход",
+    "tabRegister": "регистрация",
+    "loginSubtitle": "вход в аккаунт",
+    "registerSubtitle": "создание нового аккаунта",
+    "setupSubtitle": "настройка профиля",
+    "signIn": "войти",
+    "signingIn": "входим...",
+    "confirmPassword": "повторите пароль",
+    "loginPlaceholder": "введите логин",
+    "passwordPlaceholder": "введите пароль",
+    "confirmPasswordPlaceholder": "повторите пароль",
+    "loginRules": "от 4 до 25 символов, латиница и цифры",
+    "passwordRules": "от 4 до 25 символов, латиница и цифры",
+    "checkingLogin": "проверяем доступность логина...",
+    "loginAvailable": "логин свободен",
+    "loginTaken": "логин уже занят",
+    "loginCheckOffline": "проверим доступность при продолжении",
+    "switchToLogin": "войти",
+    "accountNotFoundInline": "аккаунт с таким логином не найден",
+    "createWithLogin": "создать аккаунт «{{login}}»",
+    "passwordsMismatch": "пароли не совпадают",
+    "passwordsMatch": "пароли совпадают",
+    "back": "назад",
+    "stepIndicator": "шаг {{current}} из {{total}}",
+    "avatarColor": "цвет профиля",
+    "uploadAvatar": "загрузить аватар",
+    "removeAvatar": "убрать аватар",
+    "createAccount": "создать аккаунт",
+    "checking": "проверка..."
   },
   "titlebar": {
     "wordmark": "zabor",
@@ -203,10 +310,16 @@
     },
     "voice": {
       "endCall": "завершить",
+      "mute": "выключить микрофон",
+      "unmute": "включить микрофон",
+      "deafen": "выключить звук",
+      "undeafen": "включить звук",
       "ping": "пинг",
       "offline": "офлайн",
       "voiceChannels": "голосовые каналы",
-      "pingValue": "{{ping}} мс"
+      "pingValue": "{{ping}} мс",
+      "jitter": "джиттер: {{jitter}} мс",
+      "loss": "потери: {{loss}}%"
     },
     "notifications": {
       "title": "уведомления",
@@ -328,10 +441,13 @@
     "error": "ошибка",
     "apply": "применить",
     "fileTooLarge": "макс 5 МБ",
+    "avatarTooLarge": "аватар слишком большой — выберите изображение поменьше",
+    "avatarCompressFailed": "не удалось сжать GIF-аватар",
     "onlyImages": "только изображения",
     "invite": "пригласить",
     "channelMembers": "участники канала",
-    "dismiss": "сбросить"
+    "dismiss": "сбросить",
+    "retry": "повторить"
   },
   "achievements": {
     "title": "достижения",
@@ -343,6 +459,7 @@
     "unlocked": "✓ получено",
     "hiddenBadge": "скрытое",
     "hoursUnit": " ч",
+    "minutesUnit": " мин",
     "summary": "{{unlocked}} / {{total}} получено",
     "first_channel": {
       "title": "первооткрыватель",
@@ -359,6 +476,18 @@
     "soul_3": {
       "title": "оратор",
       "description": "провести 100 часов в каналах"
+    },
+    "marathon": {
+      "title": "диванный марафонец",
+      "description": "провести 6 часов в канале за один заход"
+    },
+    "malysheva": {
+      "title": "малышева",
+      "description": "говорить 15 минут без перерыва"
+    },
+    "streamer": {
+      "title": "киномеханик",
+      "description": "провести 10 часов в трансляции"
     },
     "crowd": {
       "title": "массовка",
@@ -399,6 +528,10 @@
     "magnet": {
       "title": "магнит",
       "description": "добавить 20 друзей"
+    },
+    "party_host": {
+      "title": "тамада",
+      "description": "позвать друзей в каналы 10 раз"
     },
     "popular": {
       "title": "глава захолустья",
@@ -525,7 +658,8 @@
     "authThrottled": "слишком много попыток входа. попробуйте снова через {{minutes}} мин.",
     "captchaRequired": "введите код с картинки",
     "invalidCaptcha": "неверный код с картинки",
-    "expiredCaptcha": "код устарел, обновите картинку"
+    "expiredCaptcha": "код устарел, обновите картинку",
+    "sessionSaveError": "не удалось обновить сохранённую сессию. после перезапуска может потребоваться повторный вход"
   },
   "updater": {
     "title": "zabor",

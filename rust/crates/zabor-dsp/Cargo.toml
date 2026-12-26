@@ -6,5 +6,20 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+ring = ["dep:rtrb"]
+resampler = ["dep:rubato"]
+neural = ["dep:df", "dep:rnnoise2", "dep:ort", "dep:flate2", "dep:tar"]
+
+[dependencies]
+rtrb = { version = "=0.3.6", optional = true }
+rubato = { version = "=0.14.1", optional = true }
+df = { package = "deep_filter", git = "https://github.com/Rikorose/DeepFilterNet", rev = "d375b2d8309e0935d165700c91da9de862a99c31", default-features = false, optional = true }
+rnnoise2 = { version = "=0.1.2", optional = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "copy-dylibs", "api-31"], optional = true }
+flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"], optional = true }
+tar = { version = "0.4", optional = true }
+
 [lints]
 workspace = true

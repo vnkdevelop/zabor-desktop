@@ -1,9 +1,10 @@
 # ZABOR 
 
-[![Build](https://github.com/vnkdevelop/zabor-desktop/actions/workflows/build.yml/badge.svg)](https://github.com/vnkdevelop/zabor-desktop/actions/workflows/build.yml)
+[![Build](https://github.com/vnkdevelop/zabor-desktop/actions/workflows/ci.yml/badge.svg)](https://github.com/vnkdevelop/zabor-desktop/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/github/package-json/v/vnkdevelop/zabor-desktop?label=version)](https://github.com/vnkdevelop/zabor-desktop/releases)
 [![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
-[![Electron](https://img.shields.io/badge/Electron-33-47848F?logo=electron&logoColor=white)](https://www.electronjs.org/)
+[![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app/)
+[![Rust](https://img.shields.io/badge/Rust-stable-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![React](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=111827)](https://react.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 
@@ -23,7 +24,7 @@ ZABOR - приложение для голосового общения, P2P-з�
 
 ## Быстрый старт
 
-Требования: [Node.js 20+](https://nodejs.org/) и npm.
+Требования: [Node.js 20+](https://nodejs.org/), npm, Rust toolchain и MSVC для гибридного Rust-ядра.
 
 ```bash
 git clone https://github.com/vnkdevelop/zabor-desktop.git
@@ -31,39 +32,38 @@ cd zabor-desktop && npm ci
 npm run dev
 ```
 
-Приложение запускается в режиме разработки через `electron-vite`.
+Приложение запускается в режиме разработки через `hybrid:dev`: Vite dev-сервер + debug-сборка Rust/Tauri/WebView2. Electron-версия архивно хранится в `Legacy/` и не используется.
 
 ## Стек технологий
 
 | Область                 | Технологии                                                  |
 | ----------------------- | ----------------------------------------------------------- |
-| Интерфейс               | React 18, TypeScript, Tailwind CSS, Framer Motion           |
-| Desktop                 | Electron 44, electron-vite, electron-builder                |
+| Интерфейс               | React 18, TypeScript, Tailwind CSS, Anime.js                |
+| Desktop                 | Tauri 2, WebView2, Rust, Vite                               |
 | Состояние и локализация | Zustand, i18next                                            |
-| Связь                   | WebRTC, ASP.NET Core SignalR                                |
-| Медиа                   | Web Audio API, WebAssembly, ONNX Runtime Web, DeepFilterNet |
-| Backend                 | C# / .NET 10, SQLite, Entity Framework Core                 |
+| Связь                   | WebRTC, ASP.NET Core SignalR (существующий backend)         |
+| Медиа                   | Rust media/DSP core, Web Audio API, ONNX Runtime, DeepFilterNet, RNNoise |
+| Backend                 | C# / .NET 10, SQLite, Entity Framework Core (вне репозитория) |
 
 Backend не входит в этот репозиторий.
 
-### Экспериментальная миграция на Rust
+### Legacy (Electron-версия)
 
-Работа ведётся через `beta/rust-migration` и её изолированные рабочие ветки. Первый клиентский Rust-модуль — voicing autocorrelation — выполняется в WASM внутри существующего AudioWorklet, с фиксированной памятью и совместимым legacy fallback. Это частичный перенос DSP, не полностью нативный клиент: React, Electron, модели и Chromium WebRTC сохранены. Перепись backend на Rust отменена владельцем; .NET backend и Go SFU остаются прежними.
+Архивная Electron-версия (`src/main`, `src/preload`, Electron-сборщики, legacy-движок рендерера, тесты и скрипты) перенесена в `Legacy/`. Она не используется в разработке, сборке и релизе основного приложения и хранится только как память/примеры реализаций. Подробности — в [Legacy/README.md](Legacy/README.md).
 
-Beta использует отдельный профиль и канал обновлений; импорт реального stable-профиля пока не поддержан. Состояние этапов, проверки и блокеры: [docs/migration/status.md](docs/migration/status.md).
-
-Rust migration is experimental on the beta branch and its work branches. The first block-based voicing module runs as WASM inside the existing AudioWorklet with fixed memory and a legacy fallback; this is not a fully native shell/media client. React, Electron, models, Chromium WebRTC, .NET backend and Go SFU are retained. The owner cancelled the Rust backend rewrite. Beta uses a separate profile/update channel; importing a real stable profile is not supported yet.
-
-Выпуск и проверки двух устройств: [docs/migration/client-beta-testing.md](docs/migration/client-beta-testing.md). `release.bat` выбирает stable на `main` и beta на `beta/rust-migration`; `release-beta.bat` принудительно выбирает beta. Они не используют автоматический `git add .`, stash/rebase или неизвестную ветку. Переход в main выполняется отдельно после явного подтверждения тестов владельцем.
+`release.bat --hybrid` выбирает stable на `main` и beta на `beta/rust-migration`; `release-beta.bat --hybrid` принудительно выбирает beta. Они не используют автоматический `git add .`, stash/rebase или неизвестную ветку. Переход в main выполняется отдельно после явного подтверждения владельцем.
 
 
 ## Команды
 
-| Команда            | Назначение                             |
-| ------------------ | -------------------------------------- |
-| `npm run dev`      | Запуск приложения в режиме разработки  |
-| `npm run build`    | Production-сборка приложения           |
-| `npm run dist:win` | Создание Windows x64 NSIS-инсталлятора |
+| Команда                   | Назначение                                           |
+| ------------------------- | ---------------------------------------------------- |
+| `npm run dev` / `npm run hybrid:dev` | Запуск гибридного ZABOR в dev-режиме (Vite + debug Rust) |
+| `npm run build` / `build.bat` | Сборка локального инсталлятора `ZABOR Hybrid`    |
+| `npm run hybrid:build:check` | Проверка конфигурации и toolchain `ZABOR Hybrid` |
+| `npm run typecheck`       | Проверка TypeScript-интерфейса                       |
+| `npm run test:rust`       | Проверки Rust fmt/Clippy/workspace-тестов            |
+| `npm test`                | Проверки гибридной сборки и аккаунта                 |
 
 ## Установка для пользователей
 

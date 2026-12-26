@@ -26,5 +26,5 @@
     },
     "types": ["node"]
   },
-  "include": ["src/renderer/src/**/*", "src/shared/**/*"]
+  "include": ["src/renderer/src/**/*"]
 }

@@ -1,6 +1,6 @@
 # Правила допустимого использования ZABOR / ZABOR Acceptable Use Policy
 
-> Редакция от 18 сентября 2026 года.
+> Редакция от 30 ноября 2026 года. Предыдущая редакция — от 7 ноября 2026 года.
 > Русская версия является основной и имеет преимущественную силу при расхождении с переводом.
 > The Russian version is authoritative; the English translation follows below.
 
@@ -48,12 +48,16 @@
 
 ### 4. Передача файлов
 
+Этот раздел распространяется также на разрабатываемый нативный Rust-клиент. Его локальная проверка размера и SHA-256 подтверждает целостность передачи, но не проверяет допустимость или безопасность содержимого. В Hybrid отправитель подтверждает выбор в системном диалоге или в чате после перетаскивания; получение требует действия получателя. Показ сохранённого файла в проводнике не означает автоматического исполнения файла. Действующие возрастные ограничения и ответственность за содержимое сохраняются.
+
 1. Размер одного файла не ограничивается Оператором; он ограничен только свободным местом на устройствах отправителя и получателя, поскольку файлы хранятся локально у участников.
 2. Ответственность за содержимое переданного файла несёт пользователь, его отправивший.
 3. **Оператор не проверяет содержимое файлов**, поскольку они передаются напрямую между участниками и Оператору недоступны. Это означает, что Оператор не осуществляет предварительную модерацию файлов и не может гарантировать их безопасность.
 4. Получателю рекомендуется проверять получаемые файлы средствами защиты операционной системы.
 
 ### 5. Голосовое общение и запись
+
+Нативные фильтры, gate, локальные модели шумоподавления и VAD не проверяют допустимость речи и не заменяют модерацию. Эти модули находятся на этапе локальных испытаний; их добавление не изменяет действующие ограничения на общение, запись и возраст пользователей.
 
 1. Запрещается умышленно создавать помехи связи, заглушать участников, использовать звуковые средства для срыва общения.
 2. Запись разговора допускается только при наличии согласия всех записываемых участников, когда такое согласие требуется законом. Ответственность за соблюдение этого требования несёт записывающий.
@@ -124,12 +128,16 @@ The Controller **may reject or remove** any proposed material without stating re
 
 ### 4. File transfer
 
+This section also applies to the native Rust client under development. Its local size/SHA-256 check verifies transfer integrity, not content permissibility or safety. In Hybrid, the sender confirms the selection in the system picker or in the chat after dropping files; downloading requires recipient action. Revealing a saved file in Explorer does not automatically execute it. Existing age restrictions and responsibility for content continue to apply.
+
 1. The Controller sets no size limit for a single file; it is bounded only by the free space on the sender's and recipient's devices, since files are stored locally with the participants.
 2. Responsibility for the content of a transferred file rests with the user who sent it.
 3. **The Controller does not inspect file contents**, because files are transferred directly between participants and are not available to the Controller. Accordingly, the Controller performs no pre-moderation of files and cannot guarantee their safety.
 4. Recipients are advised to scan received files with their operating system's security tools.
 
 ### 5. Voice communication and recording
+
+Native filters, gates, local noise-suppression and VAD models do not assess speech permissibility or replace moderation. These modules are undergoing local testing; adding them does not change the existing restrictions on communication, recording or user age.
 
 1. You must not deliberately disrupt communication, mute participants, or use audio means to break up conversations.
 2. Recording a conversation is permitted only with the consent of all recorded participants where such consent is required by law. Responsibility for compliance rests with the person recording.

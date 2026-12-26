@@ -17,6 +17,17 @@ export class ErrorBoundary extends Component<Props, State> {
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('[ErrorBoundary] React crash:', error, info.componentStack);
+    try {
+      const invokeFn = (window as unknown as { __TAURI__?: { core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } } }).__TAURI__?.core?.invoke;
+      const maybe = invokeFn?.('record_frontend_diagnostic', {
+        kind: 'frontend',
+        code: 'react_crash',
+        detail: `${error.name}: ${error.message}`.slice(0, 220),
+      });
+      if (maybe && typeof (maybe as Promise<unknown>).catch === 'function') {
+        void (maybe as Promise<unknown>).catch(() => undefined);
+      }
+    } catch {}
   }
 
   render() {

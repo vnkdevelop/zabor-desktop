@@ -424,6 +424,11 @@ textarea,
   user-select: text;
 }
 
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear {
+  display: none;
+}
+
 .select-text,
 .select-text * {
   -webkit-user-select: text !important;

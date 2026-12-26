@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - beta/rust-migration
+  pull_request:
+    branches:
+      - main
+      - beta/rust-migration
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust -> target
+            src-tauri -> target
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            rust/target/onnxruntime-win-x64-1.31.1
+            rust/target/libclang-win-x64-18.1.1
+            rust/target/rnnoise-4ac81c5c
+            rust/target/webrtc-win-x64-a545de4
+          key: native-deps-win-x64-v1-${{ hashFiles('scripts/native/prepare-*.cjs') }}
+
+      - run: npm ci
+      - run: node scripts/native/prepare-onnx.cjs
+      - run: node scripts/native/prepare-libclang.cjs
+      - run: node scripts/native/prepare-rnnoise.cjs
+      - run: node scripts/native/prepare-webrtc.cjs
+      - run: npm run typecheck
+      - run: npm run hybrid:standard:check
+      - run: npm run hybrid:account:check
+      - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked
+      - run: cargo check --manifest-path src-tauri/Cargo.toml --features hybrid-standard --locked
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

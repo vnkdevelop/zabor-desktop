@@ -1,0 +1,813 @@
+use crate::audio_mix::{soft_limit_peak, AudioControls, AudioMixer};
+use crate::audio_settings::AudioSettings;
+use crate::media::MediaError;
+use crate::smart_gate::MicMetrics;
+use futures_util::FutureExt;
+use libwebrtc::audio_frame::AudioFrame;
+use libwebrtc::audio_source::{native::NativeAudioSource, AudioSourceOptions};
+use libwebrtc::native::apm::AudioProcessingModule;
+use std::borrow::Cow;
+use std::sync::{atomic::Ordering, Arc};
+use std::time::Instant;
+use tokio_util::sync::CancellationToken;
+use zabor_core::{DenoiserKind, VoiceProfile};
+use zabor_dsp::denoiser::{CausalHqPipeline, NullDenoiser, VoiceDenoiser};
+use zabor_dsp::expander::Crossfader;
+use zabor_dsp::filters::{UllConditioner, FRAME_LEN};
+
+#[cfg(feature = "neural-dsp")]
+const DEEPFILTER_LL_MODEL: &[u8] =
+    include_bytes!("../assets/models/DeepFilterNet3_ll_onnx.tar.gz");
+#[cfg(feature = "neural-dsp")]
+const SILERO_VAD_MODEL: &[u8] =
+    include_bytes!("../../../../src/renderer/public/silero_vad.onnx");
+const RNNOISE_FIXED_STRENGTH_DB: f32 = 19.0;
+
+pub fn audio_source() -> NativeAudioSource {
+    NativeAudioSource::new(
+        AudioSourceOptions {
+            echo_cancellation: false,
+            noise_suppression: false,
+            auto_gain_control: false,
+        },
+        48000,
+        1,
+        0,
+    )
+}
+
+fn build_hq_pipeline(profile: VoiceProfile) -> Result<Option<CausalHqPipeline>, MediaError> {
+    let VoiceProfile::HighQuality(cfg) = profile else {
+        return Ok(None);
+    };
+    if !cfg.expander_enabled && !cfg.speech_analyzer {
+        return Ok(None);
+    }
+    let effective_strength = if cfg.denoiser == DenoiserKind::RnnoiseV02 {
+        RNNOISE_FIXED_STRENGTH_DB
+    } else {
+        cfg.suppression_strength
+    };
+    let denoiser: Box<dyn VoiceDenoiser> = if !cfg.expander_enabled {
+        Box::new(NullDenoiser)
+    } else {
+        match cfg.denoiser {
+            #[cfg(feature = "neural-dsp")]
+            DenoiserKind::RnnoiseV02 => Box::new(
+                zabor_dsp::denoiser::RnnoiseV02::new(effective_strength)
+                    .map_err(|_| MediaError::Microphone)?,
+            ),
+            #[cfg(feature = "neural-dsp")]
+            DenoiserKind::DeepFilterNet3 | DenoiserKind::DeepFilterNet3Ll => {
+                let beta = 0.015
+                    + 0.040
+                        * ((effective_strength - 5.0) / 25.0)
+                            .clamp(0.0, 1.0)
+                            .powi(2);
+                Box::new(
+                    zabor_dsp::denoiser::DeepFilterOrtDenoiser::from_bytes(
+                        DEEPFILTER_LL_MODEL,
+                        effective_strength,
+                        beta,
+                        "deepfilter-ll-ort",
+                    )
+                    .map_err(|_| MediaError::Microphone)?,
+                )
+            }
+            #[cfg(not(feature = "neural-dsp"))]
+            _ => Box::new(NullDenoiser),
+        }
+    };
+    let _ = NullDenoiser;
+    let pipeline = CausalHqPipeline::new(
+        denoiser,
+        cfg.expander_enabled,
+        cfg.auto_gain,
+        effective_strength,
+        cfg.manual_threshold_db,
+    );
+    #[cfg(feature = "neural-dsp")]
+    let pipeline = if cfg.speech_analyzer {
+        let gate = zabor_dsp::denoiser::SileroSpeechGate::from_bytes(SILERO_VAD_MODEL)
+            .map_err(|_| MediaError::Microphone)?;
+        pipeline.with_speech_gate(Some(gate))
+    } else {
+        pipeline
+    };
+    Ok(Some(pipeline))
+}
+
+pub struct MicProcessor {
+    controls: Arc<AudioControls>,
+    mixer: Arc<AudioMixer>,
+    settings: AudioSettings,
+    profile: VoiceProfile,
+    revision: u64,
+    epoch: u64,
+    hq: Option<CausalHqPipeline>,
+    ull: UllConditioner,
+    mode_crossfade: Crossfader,
+    prev_out: [f32; FRAME_LEN],
+    apm: Option<AudioProcessingModule>,
+    ull_accum: [f32; FRAME_LEN],
+    ull_accum_len: usize,
+    ull_only: bool,
+    failed: bool,
+    cpu_samples_us: [u32; 64],
+    cpu_idx: usize,
+    cpu_count: usize,
+    consecutive_overruns: u8,
+}
+
+pub struct MonitoredMicFrame {
+    pub pcm: [i16; 480],
+    pub local: Option<[f32; 480]>,
+    pub local_metrics: MicMetrics,
+    pub network_metrics: MicMetrics,
+    pub epoch: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ProcessingIntent {
+    monitoring: bool,
+    network: bool,
+    publish: bool,
+}
+
+impl MicProcessor {
+    pub fn new(controls: Arc<AudioControls>, mixer: Arc<AudioMixer>) -> Result<Self, MediaError> {
+        let (settings, revision) = {
+            let settings = controls
+                .settings
+                .lock()
+                .map_err(|_| MediaError::Microphone)?;
+            (
+                settings.clone(),
+                controls.settings_revision.load(Ordering::Acquire),
+            )
+        };
+        let profile = settings.voice_profile();
+        let epoch = controls.capture_epoch.load(Ordering::Acquire);
+        let hq = build_hq_pipeline(profile)?;
+        let apm = profile
+            .echo_cancellation_enabled()
+            .then(|| AudioProcessingModule::new(true, false, false, false));
+        let processor = Self {
+            controls,
+            mixer,
+            settings,
+            profile,
+            revision,
+            epoch,
+            hq,
+            ull: UllConditioner::new(48_000.0),
+            mode_crossfade: Crossfader::new(FRAME_LEN),
+            prev_out: [0.0; FRAME_LEN],
+            apm,
+            ull_accum: [0.0; FRAME_LEN],
+            ull_accum_len: 0,
+            ull_only: false,
+            failed: false,
+            cpu_samples_us: [0; 64],
+            cpu_idx: 0,
+            cpu_count: 0,
+            consecutive_overruns: 0,
+        };
+        processor.publish_profile_diagnostics();
+        Ok(processor)
+    }
+
+    pub fn new_ull_only(controls: Arc<AudioControls>, mixer: Arc<AudioMixer>) -> Result<Self, MediaError> {
+        let (settings, revision) = {
+            let settings = controls
+                .settings
+                .lock()
+                .map_err(|_| MediaError::Microphone)?;
+            (
+                settings.clone(),
+                controls.settings_revision.load(Ordering::Acquire),
+            )
+        };
+        let profile = settings.voice_profile();
+        let epoch = controls.capture_epoch.load(Ordering::Acquire);
+        let processor = Self {
+            controls,
+            mixer,
+            settings,
+            profile,
+            revision,
+            epoch,
+            hq: None,
+            ull: UllConditioner::new(48_000.0),
+            mode_crossfade: Crossfader::new(FRAME_LEN),
+            prev_out: [0.0; FRAME_LEN],
+            apm: None,
+            ull_accum: [0.0; FRAME_LEN],
+            ull_accum_len: 0,
+            ull_only: true,
+            failed: false,
+            cpu_samples_us: [0; 64],
+            cpu_idx: 0,
+            cpu_count: 0,
+            consecutive_overruns: 0,
+        };
+        processor.publish_profile_diagnostics();
+        Ok(processor)
+    }
+
+    fn reset(&mut self) -> Result<(), MediaError> {
+        if let Some(hq) = &mut self.hq {
+            hq.reset().map_err(|_| MediaError::Microphone)?;
+        }
+        self.ull.reset();
+        self.mode_crossfade.reset();
+        self.prev_out.fill(0.0);
+        self.ull_accum.fill(0.0);
+        self.ull_accum_len = 0;
+        self.apm = (!self.ull_only && self.profile.echo_cancellation_enabled())
+            .then(|| AudioProcessingModule::new(true, false, false, false));
+        self.mixer.clear_reverse();
+        self.consecutive_overruns = 0;
+        self.failed = false;
+        Ok(())
+    }
+
+    fn refresh(&mut self, gap: bool) -> Result<(), MediaError> {
+        let revision = self.controls.settings_revision.load(Ordering::Acquire);
+        let epoch = self.controls.capture_epoch.load(Ordering::Acquire);
+        let mut reset = gap || epoch != self.epoch;
+        self.epoch = epoch;
+        if revision != self.revision {
+            let (settings, revision) = {
+                let settings = self
+                    .controls
+                    .settings
+                    .lock()
+                    .map_err(|_| MediaError::Microphone)?;
+                (
+                    settings.clone(),
+                    self.controls.settings_revision.load(Ordering::Acquire),
+                )
+            };
+            let next_profile = settings.voice_profile();
+            let mode_switched =
+                next_profile.is_ultra_low_latency() != self.profile.is_ultra_low_latency();
+            let rebuild_hq = match (self.profile, next_profile) {
+                (VoiceProfile::HighQuality(a), VoiceProfile::HighQuality(b)) => {
+                    a.denoiser != b.denoiser
+                        || a.expander_enabled != b.expander_enabled
+                        || a.speech_analyzer != b.speech_analyzer
+                }
+                _ => mode_switched,
+            };
+            let rebuild_apm = next_profile.echo_cancellation_enabled()
+                != self.profile.echo_cancellation_enabled();
+            self.settings = settings;
+            self.profile = next_profile;
+            self.revision = revision;
+            if mode_switched {
+                self.mode_crossfade.trigger();
+            }
+            if mode_switched || rebuild_hq {
+                self.cpu_idx = 0;
+                self.cpu_count = 0;
+                self.controls
+                    .diagnostics_denoiser_max_us
+                    .store(0, Ordering::Release);
+            }
+            if !self.ull_only {
+                if rebuild_hq {
+                    self.hq = build_hq_pipeline(self.profile)?;
+                }
+                if let Some(hq) = &mut self.hq {
+                    if let VoiceProfile::HighQuality(cfg) = self.profile {
+                        let effective_strength = if cfg.denoiser == DenoiserKind::RnnoiseV02 {
+                            RNNOISE_FIXED_STRENGTH_DB
+                        } else {
+                            cfg.suppression_strength
+                        };
+                        hq.set_strength(effective_strength);
+                        hq.set_manual_threshold_db(cfg.manual_threshold_db);
+                        hq.set_flags(cfg.expander_enabled, cfg.auto_gain);
+                    }
+                }
+                if rebuild_apm {
+                    self.apm = self
+                        .profile
+                        .echo_cancellation_enabled()
+                        .then(|| AudioProcessingModule::new(true, false, false, false));
+                    reset = true;
+                }
+            }
+            self.publish_profile_diagnostics();
+        }
+        if reset {
+            self.reset()?;
+        }
+        Ok(())
+    }
+
+    fn publish_profile_diagnostics(&self) {
+        let (kind_code, algo_delay) = match self.profile {
+            VoiceProfile::UltraLowLatencyFixed => (1u8, 0u32),
+            VoiceProfile::HighQuality(cfg) if !cfg.expander_enabled && !cfg.speech_analyzer => {
+                (0u8, 0u32)
+            }
+            VoiceProfile::HighQuality(cfg) => {
+                let code = if !cfg.expander_enabled {
+                    #[cfg(feature = "neural-dsp")]
+                    {
+                        5u8
+                    }
+                    #[cfg(not(feature = "neural-dsp"))]
+                    {
+                        4u8
+                    }
+                } else {
+                    match cfg.denoiser {
+                        #[cfg(feature = "neural-dsp")]
+                        DenoiserKind::RnnoiseV02 => {
+                            if cfg.speech_analyzer { 6u8 } else { 2u8 }
+                        }
+                        #[cfg(feature = "neural-dsp")]
+                        DenoiserKind::DeepFilterNet3 | DenoiserKind::DeepFilterNet3Ll => {
+                            if cfg.speech_analyzer { 7u8 } else { 3u8 }
+                        }
+                        #[cfg(not(feature = "neural-dsp"))]
+                        _ => 4u8,
+                    }
+                };
+                let delay = self
+                    .hq
+                    .as_ref()
+                    .map(|hq| hq.algorithmic_delay_samples() as u32)
+                    .unwrap_or(0);
+                (code, delay)
+            }
+        };
+        if !self.ull_only || self.profile.is_ultra_low_latency() {
+            self.controls
+                .diagnostics_denoiser_kind
+                .store(kind_code, Ordering::Release);
+            self.controls
+                .diagnostics_dsp_algo_delay_samples
+                .store(algo_delay, Ordering::Release);
+            self.controls
+                .diagnostics_aec_enabled
+                .store(self.profile.echo_cancellation_enabled(), Ordering::Release);
+        }
+    }
+
+    fn record_cpu_us(&mut self, elapsed_us: u32) {
+        self.controls
+            .diagnostics_denoiser_last_us
+            .store(elapsed_us, Ordering::Release);
+        let mut prev_max = self
+            .controls
+            .diagnostics_denoiser_max_us
+            .load(Ordering::Relaxed);
+        while elapsed_us > prev_max {
+            match self.controls.diagnostics_denoiser_max_us.compare_exchange_weak(
+                prev_max,
+                elapsed_us,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(cur) => prev_max = cur,
+            }
+        }
+        self.cpu_samples_us[self.cpu_idx] = elapsed_us;
+        self.cpu_idx = (self.cpu_idx + 1) % self.cpu_samples_us.len();
+        self.cpu_count = (self.cpu_count + 1).min(self.cpu_samples_us.len());
+        if self.cpu_idx == 0 && self.cpu_count > 0 {
+            let mut sorted = self.cpu_samples_us[..self.cpu_count].to_vec();
+            sorted.sort_unstable();
+            let p50 = sorted[sorted.len() / 2];
+            let p99 = sorted[(sorted.len().saturating_sub(1) * 99) / 100];
+            self.controls
+                .diagnostics_denoiser_p50_us
+                .store(p50, Ordering::Release);
+            self.controls
+                .diagnostics_denoiser_p99_us
+                .store(p99, Ordering::Release);
+        }
+    }
+
+    pub fn process_ull_quantum(
+        &mut self,
+        samples: &[f32],
+        channels: usize,
+        gap: bool,
+    ) -> Option<MonitoredMicFrame> {
+        if !(1..=2).contains(&channels) || !samples.len().is_multiple_of(channels) {
+            return None;
+        }
+        let _ = self.refresh(gap);
+        if !self.profile.is_ultra_low_latency() {
+            return None;
+        }
+        let frames = samples.len() / channels;
+        if frames == 0 || frames > FRAME_LEN {
+            return None;
+        }
+        let started = Instant::now();
+        let muted = self.controls.effectively_muted();
+        let gain = self.settings.input_gain();
+        let mut mono = [0.0_f32; FRAME_LEN];
+        if !muted {
+            for (i, chunk) in samples.chunks_exact(channels).enumerate() {
+                let sum: f32 = chunk
+                    .iter()
+                    .map(|s| if s.is_finite() { *s } else { 0.0 })
+                    .sum();
+                mono[i] = (sum / channels as f32).clamp(-1.0, 1.0);
+            }
+            self.ull.process_slice(&mut mono[..frames]);
+            for s in &mut mono[..frames] {
+                let amplified = *s * gain;
+                *s = soft_limit_peak(amplified.abs(), 0.891, 0.995).copysign(amplified);
+            }
+            self.controls.push_ull_tx_samples(&mono[..frames]);
+        } else {
+            self.controls.push_ull_tx_samples(&mono[..frames]);
+        }
+        self.record_cpu_us(started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
+        let take = frames.min(FRAME_LEN - self.ull_accum_len);
+        self.ull_accum[self.ull_accum_len..self.ull_accum_len + take]
+            .copy_from_slice(&mono[..take]);
+        self.ull_accum_len += take;
+        if self.ull_accum_len < FRAME_LEN {
+            return None;
+        }
+        let full = self.ull_accum;
+        self.ull_accum_len = 0;
+        if take < frames {
+            let rem = frames - take;
+            self.ull_accum[..rem].copy_from_slice(&mono[take..frames]);
+            self.ull_accum_len = rem;
+        }
+        let mut pcm = [0i16; 480];
+        let mut sum_sq = 0.0_f64;
+        for (dst, &src) in pcm.iter_mut().zip(full.iter()) {
+            *dst = to_pcm(src);
+            sum_sq += f64::from(src) * f64::from(src);
+        }
+        let db = (20.0 * (sum_sq / 480.0).sqrt().max(1e-6).log10()).clamp(-100.0, 0.0) as f32;
+        let speaking = !muted && db > -48.0;
+        self.controls.mic_db.store(db.to_bits(), Ordering::Release);
+        self.controls.speaking.store(speaking, Ordering::Release);
+        let metrics = MicMetrics {
+            db,
+            speaking,
+            ..MicMetrics::default()
+        };
+        Some(MonitoredMicFrame {
+            pcm,
+            local: Some(full),
+            local_metrics: metrics,
+            network_metrics: metrics,
+            epoch: self.epoch,
+        })
+    }
+
+    pub fn process(&mut self, samples: &[f32], channels: usize, gap: bool) -> [i16; 480] {
+        self.process_frame(
+            samples,
+            channels,
+            gap,
+            ProcessingIntent {
+                monitoring: false,
+                network: true,
+                publish: true,
+            },
+        )
+        .pcm
+    }
+
+    pub fn process_monitored(
+        &mut self,
+        samples: &[f32],
+        channels: usize,
+        gap: bool,
+    ) -> MonitoredMicFrame {
+        self.process_frame(
+            samples,
+            channels,
+            gap,
+            ProcessingIntent {
+                monitoring: true,
+                network: true,
+                publish: true,
+            },
+        )
+    }
+
+    pub fn process_shared(
+        &mut self,
+        samples: &[f32],
+        channels: usize,
+        gap: bool,
+        monitoring: bool,
+        network: bool,
+    ) -> MonitoredMicFrame {
+        self.process_frame(
+            samples,
+            channels,
+            gap,
+            ProcessingIntent {
+                monitoring,
+                network,
+                publish: false,
+            },
+        )
+    }
+
+    fn process_frame(
+        &mut self,
+        samples: &[f32],
+        channels: usize,
+        gap: bool,
+        intent: ProcessingIntent,
+    ) -> MonitoredMicFrame {
+        let mut frame = MonitoredMicFrame {
+            pcm: [0; 480],
+            local: None,
+            local_metrics: MicMetrics {
+                db: -100.0,
+                ..MicMetrics::default()
+            },
+            network_metrics: MicMetrics {
+                db: -100.0,
+                ..MicMetrics::default()
+            },
+            epoch: self.epoch,
+        };
+        let result = self.process_inner(samples, channels, gap, intent, &mut frame);
+        frame.epoch = self.epoch;
+        if result.is_err() {
+            self.failed = true;
+            frame.pcm.fill(0);
+            frame.local = None;
+            if intent.publish {
+                self.controls.speaking.store(false, Ordering::Release);
+                self.controls
+                    .mic_db
+                    .store((-100.0_f32).to_bits(), Ordering::Release);
+            }
+        }
+        if intent.publish {
+            self.controls
+                .processor_failed
+                .store(self.failed, Ordering::Release);
+        }
+        frame
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn rebuild(&mut self) -> Result<(), MediaError> {
+        self.controls.capture_restarting();
+        match Self::new(self.controls.clone(), self.mixer.clone()) {
+            Ok(processor) => {
+                *self = processor;
+                self.controls
+                    .processor_failed
+                    .store(false, Ordering::Release);
+                Ok(())
+            }
+            Err(error) => {
+                self.failed = true;
+                self.controls
+                    .processor_failed
+                    .store(true, Ordering::Release);
+                Err(error)
+            }
+        }
+    }
+
+    fn process_inner(
+        &mut self,
+        samples: &[f32],
+        channels: usize,
+        gap: bool,
+        intent: ProcessingIntent,
+        frame: &mut MonitoredMicFrame,
+    ) -> Result<(), MediaError> {
+        let ProcessingIntent {
+            monitoring,
+            network,
+            publish,
+        } = intent;
+        if !(1..=2).contains(&channels)
+            || samples.len() != FRAME_LEN * channels
+            || samples.iter().any(|sample| !sample.is_finite())
+        {
+            return Err(MediaError::Microphone);
+        }
+        self.refresh(gap)?;
+        if self.failed {
+            return Err(MediaError::Microphone);
+        }
+        let muted = self.controls.effectively_muted() && !monitoring;
+        let mut input = [0.0_f32; FRAME_LEN];
+        if !muted {
+            for (dst, chunk) in input.iter_mut().zip(samples.chunks_exact(channels)) {
+                *dst = (chunk.iter().map(|s| f64::from(*s)).sum::<f64>() / channels as f64)
+                    .clamp(-1.0, 1.0) as f32;
+            }
+        }
+        if let Some(apm) = &mut self.apm {
+            let mut reverse = [0_i16; FRAME_LEN];
+            while self.mixer.drain_reverse_frame(&mut reverse) {
+                apm.process_reverse_stream(&mut reverse, 48000, 1)
+                    .map_err(|_| MediaError::Microphone)?;
+            }
+            for (sample, target) in input.iter().zip(frame.pcm.iter_mut()) {
+                *target = to_pcm(*sample);
+            }
+            apm.set_stream_delay_ms(
+                (self.controls.render_delay_ms.load(Ordering::Acquire) + 10).min(500) as i32,
+            )
+            .map_err(|_| MediaError::Microphone)?;
+            apm.process_stream(&mut frame.pcm, 48000, 1)
+                .map_err(|_| MediaError::Microphone)?;
+            for (sample, source) in input.iter_mut().zip(frame.pcm.iter()) {
+                *sample = f32::from(*source) / 32768.0;
+            }
+        } else {
+            self.mixer.clear_reverse();
+        }
+        let mut output = [0.0_f32; FRAME_LEN];
+        let metrics = if self.profile.is_ultra_low_latency() {
+            output.copy_from_slice(&input);
+            self.ull.process_slice(&mut output);
+            let gain = self.settings.input_gain();
+            for s in &mut output {
+                let amplified = *s * gain;
+                *s = soft_limit_peak(amplified.abs(), 0.891, 0.995).copysign(amplified);
+            }
+            self.controls.push_ull_tx_samples(&output);
+            let rms = frame_rms(&output);
+            let db = (20.0 * rms.max(1e-6).log10()).clamp(-100.0, 0.0) as f32;
+            MicMetrics {
+                db,
+                speaking: !muted && db > -48.0,
+                ..MicMetrics::default()
+            }
+        } else if let Some(hq) = &mut self.hq {
+            let started = Instant::now();
+            let fell_back = match hq.process_frame(&input, &mut output) {
+                Ok(fb) => fb,
+                Err(_) => {
+                    hq.process_fallback_frame(&input, &mut output);
+                    true
+                }
+            };
+            let elapsed_us = started.elapsed().as_micros() as u32;
+            if elapsed_us > 12_000 {
+                self.consecutive_overruns = self.consecutive_overruns.saturating_add(1);
+            } else {
+                self.consecutive_overruns = 0;
+            }
+            let cpu_overload = elapsed_us > 25_000 || self.consecutive_overruns >= 3;
+            if fell_back || cpu_overload {
+                self.controls
+                    .diagnostics_cpu_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                if cpu_overload && !fell_back {
+                    hq.process_fallback_frame(&input, &mut output);
+                }
+            }
+            let level_db = hq.level_db();
+            let active = hq.is_speech_active();
+            self.record_cpu_us(elapsed_us);
+            MicMetrics {
+                db: level_db,
+                speaking: !muted && active,
+                ..MicMetrics::default()
+            }
+        } else {
+            let started = Instant::now();
+            output.copy_from_slice(&input);
+            let rms = frame_rms(&output);
+            let db = (20.0 * rms.max(1e-6).log10()).clamp(-100.0, 0.0) as f32;
+            self.record_cpu_us(started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
+            MicMetrics {
+                db,
+                speaking: !muted && db > -48.0,
+                ..MicMetrics::default()
+            }
+        };
+        if self.mode_crossfade.is_active() {
+            self.mode_crossfade.mix_in_place(&self.prev_out, &mut output);
+        }
+        self.prev_out.copy_from_slice(&output);
+        if output.iter().any(|sample| !sample.is_finite()) {
+            output.fill(0.0);
+        }
+        let mut local = [0.0; FRAME_LEN];
+        let gain = if self.profile.is_ultra_low_latency() {
+            1.0
+        } else {
+            self.settings.input_gain()
+        };
+        for ((target, local), sample) in frame.pcm.iter_mut().zip(&mut local).zip(output) {
+            let amplified = sample * gain;
+            *local = soft_limit_peak(amplified.abs(), 0.95, 0.995).copysign(amplified);
+            *target = to_pcm(*local);
+        }
+        let current_epoch = self.controls.capture_epoch.load(Ordering::Acquire) == self.epoch;
+        if monitoring
+            && current_epoch
+            && self.controls.input_device_epoch.load(Ordering::Acquire)
+                == self.controls.input_route_epoch.load(Ordering::Acquire)
+        {
+            frame.local = Some(local);
+            frame.local_metrics = metrics;
+        }
+        let muted = !network || self.controls.effectively_muted() || !current_epoch;
+        if muted {
+            frame.pcm.fill(0);
+        }
+        frame.network_metrics = MicMetrics {
+            db: if muted { -100.0 } else { metrics.db },
+            speaking: !muted && metrics.speaking,
+            ..metrics
+        };
+        if publish {
+            self.controls
+                .mic_db
+                .store(frame.network_metrics.db.to_bits(), Ordering::Release);
+            self.controls
+                .speaking
+                .store(frame.network_metrics.speaking, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+fn frame_rms(samples: &[f32]) -> f64 {
+    let sum: f64 = samples.iter().map(|s| f64::from(*s) * f64::from(*s)).sum();
+    (sum / samples.len() as f64).sqrt()
+}
+
+fn to_pcm(sample: f32) -> i16 {
+    (f64::from(sample.clamp(-1.0, 1.0)) * if sample < 0.0 { 32768.0 } else { 32767.0 }).round()
+        as i16
+}
+
+pub struct MicSubmission {
+    source: NativeAudioSource,
+    controls: Arc<AudioControls>,
+    stop: CancellationToken,
+}
+
+impl MicSubmission {
+    pub fn new(
+        source: NativeAudioSource,
+        controls: Arc<AudioControls>,
+        stop: CancellationToken,
+    ) -> Self {
+        Self {
+            source,
+            controls,
+            stop,
+        }
+    }
+    pub fn submit(&self, pcm: &mut [i16; 480], epoch: u64) -> Result<(), MediaError> {
+        if self.stop.is_cancelled() {
+            pcm.fill(0);
+            return Ok(());
+        }
+        if self.controls.effectively_muted()
+            || self.controls.processor_failed.load(Ordering::Acquire)
+            || self.controls.capture_epoch.load(Ordering::Acquire) != epoch
+            || self.controls.input_device_epoch.load(Ordering::Acquire)
+                != self.controls.input_route_epoch.load(Ordering::Acquire)
+        {
+            pcm.fill(0);
+        }
+        let frame = AudioFrame {
+            data: Cow::Borrowed(pcm),
+            sample_rate: 48000,
+            num_channels: 1,
+            samples_per_channel: 480,
+        };
+        match self.source.capture_frame(&frame).now_or_never() {
+            Some(Ok(())) => Ok(()),
+            _ => {
+                self.controls
+                    .processor_failed
+                    .store(true, Ordering::Release);
+                Err(MediaError::Microphone)
+            }
+        }
+    }
+}

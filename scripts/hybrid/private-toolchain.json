@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "distribution": "electron-builder/nsis-3.0.4.1",
+  "reportedVersion": "v3.04",
+  "compiler": "Bin/makensis.exe",
+  "files": {
+    "Bin/makensis.exe": "e277b7378931b74392015f5ad6b1d744dcd8a347baa4480350a75ebeab8d8e3d",
+    "Bin/zlib1.dll": "c78eab41b346598736be1196eb949660b710356ad83204f6ef5bf9585c94731e",
+    "Stubs/zlib-x86-unicode": "aed7cb7405345d69121485184cf59b608686e144a19f5cf579b1adf5d97f7328",
+    "Stubs/uninst": "ba82bb5d90262417a18cec6631bbd8b880020eb159b45f264a9145196dfb8f3a",
+    "Plugins/x86-unicode/System.dll": "3eb38ae99653a7dbc724132ee240f6e5c4af4bfe7c01d31d23faf373f9f2eaca"
+  }
+}

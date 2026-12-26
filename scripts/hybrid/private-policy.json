@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "channel": "hybrid-private-local",
+  "product": "ZABOR Hybrid Private",
+  "identifier": "com.zabor.hybrid-private",
+  "executable": "zabor-hybrid-private.exe",
+  "installRelative": "Programs/ZABOR Hybrid Private",
+  "nativeProfileRelative": "zabor-desktop-hybrid-private/native-profile",
+  "webviewRelative": "zabor-desktop-hybrid-private/webview",
+  "mutex": "Local\\ZABOR.Hybrid.Private.InstallLease",
+  "uninstallKey": "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\com.zabor.hybrid-private",
+  "runValue": "zabor-hybrid-private",
+  "target": "x86_64-pc-windows-msvc",
+  "features": ["account-bridge", "neural-dsp"],
+  "minimumWindowsBuild": 19041,
+  "minimumWebviewMajor": 120,
+  "requiredPayload": ["zabor-hybrid-private.exe", "WebView2Loader.dll", "onnxruntime.dll", "onnxruntime_providers_shared.dll"],
+  "rejectedArtifacts": ["cb6581b2eb78645aa182dbe66aa71793fe6ccccc892e18448f21ab494f5ef6fe"],
+  "pinnedPayload": {
+    "onnxruntime.dll": "cb2fa518b18356617f6f9f460c012501da2819ec7e5c1d80bd8f5de20492db0c",
+    "onnxruntime_providers_shared.dll": "8cea20be64259950cda8643af0ed42c2a424400fc3bb9bb29f9a35cee6b3419f"
+  },
+  "embeddedManifests": {
+    "zabor-hybrid-private.exe": [{ "id": 1, "language": 1033, "size": 334, "sha256": "b1cb832f790c153aa0e9a66f76e75460263cf1d41971d2dbcc9a4d87ec18b7d8" }],
+    "WebView2Loader.dll": [],
+    "onnxruntime.dll": [{ "id": 2, "language": 1033, "size": 381, "sha256": "4bb79dcea0a901f7d9eac5aa05728ae92acb42e0cb22e5dd14134f4421a3d8df" }],
+    "onnxruntime_providers_shared.dll": [{ "id": 2, "language": 1033, "size": 381, "sha256": "4bb79dcea0a901f7d9eac5aa05728ae92acb42e0cb22e5dd14134f4421a3d8df" }]
+  },
+  "requiredLegal": {
+    "legal/onnxruntime/LICENSE": "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674",
+    "legal/onnxruntime/ThirdPartyNotices.txt": "c53a76501ef60db6f865f20599f220761201ac4057683acefdab37d861b86622"
+  },
+  "requiredNotices": ["legal/LICENSE", "legal/THIRD-PARTY-NOTICES.md", "legal/PRIVACY.md", "legal/TERMS.md", "legal/CRYPTO-NOTICE.md"],
+  "forbiddenNames": ["electron.exe", "ZABOR.exe", "zabor-native.exe", "chrome_elf.dll", "libcef.dll", "msedgewebview2.exe", "app.asar", "zaborupdater.exe", "zaborinputsimulator.exe"],
+  "requiredRuntimeChecks": ["production-noargs", "production-minimized", "saved-session-resume", "durable-logout", "full-original-ui-services", "desktop-tray-autostart", "capture-video-camera", "remote-control-current-p2p-ack", "relay-only-privacy", "voice-device-dsp", "chat-files-incoming-retry-default-held", "file-queue-full-regression", "webview-close-os32-regression", "whole-app-responsiveness-budgets", "paired-profile-webview-cleanup", "installed-path-install-lease-contract", "missing-invalid-server-admission"],
+  "sourceScopes": ["src-tauri", "rust", "src/renderer", "scripts/hybrid", "tests/hybrid-*", "package.json", "package-lock.json", "vite.hybrid.config.ts", "build/icon.ico", "licenses", "LICENSE", "THIRD-PARTY-NOTICES.md", "PRIVACY.md", "TERMS.md", "CRYPTO-NOTICE.md"],
+  "systemDlls": ["advapi32.dll", "avrt.dll", "bcrypt.dll", "bcryptprimitives.dll", "cfgmgr32.dll", "combase.dll", "comctl32.dll", "comdlg32.dll", "credui.dll", "crypt32.dll", "d2d1.dll", "d3d11.dll", "d3d12.dll", "dcomp.dll", "dbghelp.dll", "dnsapi.dll", "dwmapi.dll", "dwrite.dll", "dxgi.dll", "gdi32.dll", "hid.dll", "imm32.dll", "iphlpapi.dll", "kernel32.dll", "ksuser.dll", "ktmw32.dll", "mf.dll", "mfplat.dll", "mfreadwrite.dll", "mfuuid.dll", "mmdevapi.dll", "msdmo.dll", "msimg32.dll", "msvcrt.dll", "ncrypt.dll", "netapi32.dll", "ntdll.dll", "ole32.dll", "oleacc.dll", "oleaut32.dll", "opengl32.dll", "powrprof.dll", "propsys.dll", "psapi.dll", "rpcrt4.dll", "secur32.dll", "setupapi.dll", "shell32.dll", "shlwapi.dll", "uiautomationcore.dll", "user32.dll", "userenv.dll", "usp10.dll", "uxtheme.dll", "version.dll", "windowscodecs.dll", "winhttp.dll", "wininet.dll", "winmm.dll", "winnsi.dll", "winspool.drv", "wintrust.dll", "wldap32.dll", "ws2_32.dll", "wtsapi32.dll"],
+  "systemRuntimeDlls": ["msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"]
+}

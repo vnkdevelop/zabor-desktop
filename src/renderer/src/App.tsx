@@ -1,6 +1,6 @@
 import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback, memo } from 'react';
 import { createPortal } from 'react-dom';
-import { Gear as Settings, Microphone as Mic, MicrophoneSlash as MicOff, Headphones, PhoneCall as Phone, Eye, EyeSlash as EyeOff, UserMinus, UserMinus as UserX, Camera, Check, X, SignOut as LogOut, UserPlus, Envelope as Mail, PencilSimple as Edit2, SpeakerHigh as Volume2, SpeakerSlash, PhoneDisconnect as PhoneOff, WifiHigh as Wifi, WifiSlash as WifiOff, Users, SignOut as LeaveIcon, Crown, Globe, Trophy, Plus, Key, UserCircleMinus, UserCheck, Desktop, CornersIn, CornersOut, CursorClick, Sparkle, Trash, ArrowsClockwise, ChatCircle, Info } from '@phosphor-icons/react';
+import { Gear as Settings, Microphone as Mic, MicrophoneSlash as MicOff, Headphones, PhoneCall as Phone, Eye, EyeSlash as EyeOff, UserMinus, UserMinus as UserX, Camera, Check, X, SignOut as LogOut, UserPlus, Envelope as Mail, PencilSimple as Edit2, SpeakerHigh as Volume2, SpeakerSlash, PhoneDisconnect as PhoneOff, Users, SignOut as LeaveIcon, Crown, Globe, Trophy, Plus, Key, Copy, UserCircleMinus, UserCheck, Desktop, CornersIn, CornersOut, CursorClick, Sparkle, Trash, ArrowsClockwise, ChatCircle, Info, Bug } from '@phosphor-icons/react';
 import { useTranslation, Trans } from 'react-i18next';
 
 import { useAppStore, User, VoiceChannel } from './store/useAppStore';
@@ -11,7 +11,6 @@ import { isPackedGif, packGif, unpackGif, getDisplaySrc, getStaticFrameSync, pre
 import i18n from './i18n';
 
 import { ACHIEVEMENTS, getAchievementDef, formatProgress, AchievementsPayload, getProgressPercent, AchievementDef } from './achievements';
-import { translateJoke } from './utils/jokesTranslation';
 import { formatLastOnline } from './utils/presence';
 
 import { TitleBar } from './components/Layout/TitleBar';
@@ -19,14 +18,18 @@ import { Md3Slider } from './components/Shared/Md3Slider';
 import { Md3Switch } from './components/Shared/Md3Switch';
 import { GlassSelect } from './components/Shared/GlassSelect';
 import { AvatarImg } from './components/Shared/AvatarImg';
+import { PingIndicator } from './components/Shared/PingIndicator';
+import { KeyFigures, shortKeyCode } from './components/Shared/KeyFigures';
 import { StreamPicker } from './components/Stream/StreamPicker';
 import { RemoteControlPill } from './components/Stream/RemoteControlPill';
 import { RC_OP_PING, RC_OP_RESET, RC_OP_START, RC_OP_STOP } from './services/remoteControl';
 import { StreamCard } from './components/Stream/StreamCard';
 import { NoiseSuppressionSettings, type CalibrationPhase, type SmartNoiseModel } from './components/Settings/NoiseSuppressionSettings';
 import { MIC_TEST_PANEL_GAP_PX, MicTestPanel } from './components/Settings/MicTestPanel';
+import { AccountSettingsTab } from './components/Settings/AccountSettingsTab';
+import { AuthScreen, type AuthStep, type LoginAvailabilityResult } from './components/Auth/AuthScreen';
 import { UpdateModal } from './components/Modals/UpdateModal';
-import { ChatPanel } from './components/Chat/ChatPanel';
+import { ChatPanel, chatErrorKey, copyText } from './components/Chat/ChatPanel';
 import { ActiveSessionPip } from './components/Chat/ActiveSessionPip';
 import { chatPeer } from './services/chatPeer';
 import { useChatStore } from './store/useChatStore';
@@ -267,6 +270,7 @@ SpeakingAvatar.displayName = 'SpeakingAvatar';
 export default function App() {
   const { t, i18n } = useTranslation();
   const store = useAppStore();
+  const reportChatError = (error: unknown) => store.setSystemToast(t(chatErrorKey(error)));
 
   const [isAuth, setIsAuth] = useState(false);
   const [language, setLanguage] = useState(i18n.language || 'ru');
@@ -319,6 +323,9 @@ export default function App() {
   const selectedChatFriendId = useChatStore(state => state.selectedFriendId);
   const selectChatFriend = useChatStore(state => state.selectFriend);
   const unreadChats = useChatStore(state => state.unread);
+  const profileKeyState = useChatStore(state => store.selectedProfileUser ? state.keyStates[store.selectedProfileUser.id] : undefined);
+  const profileKeyOwn = store.selectedProfileUser?.id === store.currentUser?.id;
+  const profileKeyFingerprint = profileKeyOwn ? profileKeyState?.ownFingerprint ?? null : profileKeyState?.pendingFingerprint ?? profileKeyState?.fingerprint ?? null;
   const hasUnreadChats = Object.values(unreadChats).some(Boolean);
   const overlayTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const [windowSize, setWindowSize] = useState({
@@ -491,7 +498,7 @@ export default function App() {
   const [login, setLogin] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [authStep, setAuthStep] = useState<'login' | 'confirm' | 'setup'>('login');
+  const [authStep, setAuthStep] = useState<AuthStep>('login');
   const [error, setError] = useState('');
   const [captchaData, setCaptchaData] = useState<{ id: string; imageBase64: string } | null>(null);
   const [captchaAnswer, setCaptchaAnswer] = useState('');
@@ -506,6 +513,15 @@ export default function App() {
   const [editProfileAboutMe, setEditProfileAboutMe] = useState('');
   const [isEditingProfile, setIsEditingProfile] = useState(false);
   const [isLoginCopied, setIsLoginCopied] = useState(false);
+  const [showProfileKey, setShowProfileKey] = useState(false);
+  const [showProfileKeyDetails, setShowProfileKeyDetails] = useState(false);
+
+  useEffect(() => {
+    if (!store.modals.profile) {
+      setShowProfileKey(false);
+      setShowProfileKeyDetails(false);
+    }
+  }, [store.modals.profile]);
 
   const [newChannelName, setNewChannelName] = useState('');
   const [editChannelName, setEditChannelName] = useState('');
@@ -555,6 +571,7 @@ export default function App() {
   const [isSwitchingChannel, setIsSwitchingChannel] = useState(false);
   const [autoLaunch, setAutoLaunch] = useState(false);
   const [minimizeToTray, setMinimizeToTray] = useState(true);
+  const [desktopSettingsLoaded, setDesktopSettingsLoaded] = useState(false);
 
   const [contextMenu, setContextMenu] = useState<{
     visible: boolean; x: number; y: number;
@@ -588,6 +605,10 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<'general' | 'audio' | 'privacy' | 'account'>('general');
   const [relayOnlyIce, setRelayOnlyIce] = useState(() => webrtc.isRelayOnlyIce());
   const [showDeleteAccountModal, setShowDeleteAccountModal] = useState(false);
+  const [showBugReportModal, setShowBugReportModal] = useState(false);
+  const [isCompressingAvatar, setIsCompressingAvatar] = useState(false);
+  const [bugReportNote, setBugReportNote] = useState('');
+  const [isSendingBugReport, setIsSendingBugReport] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [deleteAccountError, setDeleteAccountError] = useState('');
   const [isDeletingAccount, setIsDeletingAccount] = useState(false);
@@ -602,9 +623,11 @@ export default function App() {
   const [sentInvites, setSentInvites] = useState<Set<string>>(new Set());
   const [inviteLoadingChannelId, setInviteLoadingChannelId] = useState<string | null>(null);
   const [isChannelMembersLoading, setIsChannelMembersLoading] = useState(false);
+  const [channelMembersError, setChannelMembersError] = useState(false);
   const [channelFullMax, setChannelFullMax] = useState(DEFAULT_CHANNEL_MAX_USERS);
   const inviteRequestIdRef = useRef(0);
   const membersRequestIdRef = useRef(0);
+  const lastInviteChannelRef = useRef<string | null>(store.currentChannelId);
 
   const addSentInvite = useCallback((userId: string) => {
     setSentInvites(prev => new Set(prev).add(userId));
@@ -624,6 +647,25 @@ export default function App() {
       return next;
     });
   }, []);
+
+  useEffect(() => {
+    const channelChanged = lastInviteChannelRef.current !== store.currentChannelId;
+    lastInviteChannelRef.current = store.currentChannelId;
+    setSentInvites(prev => {
+      if (prev.size === 0) return prev;
+      if (channelChanged || store.currentChannelId === null) return new Set();
+      const voiceUserIds = new Set(store.voiceUsers.map(user => user.id));
+      const next = new Set(prev);
+      let changed = false;
+      for (const id of prev) {
+        if (voiceUserIds.has(id)) {
+          next.delete(id);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [store.voiceUsers, store.currentChannelId]);
 
   useEffect(() => {
     setProfileFriendRequestStatus('idle');
@@ -700,8 +742,7 @@ export default function App() {
   const [cropContext, setCropContext] = useState<'setup' | 'profile'>('setup');
   const [cropGifDataUrl, setCropGifDataUrl] = useState<string | null>(null);
 
-  const [ping, setPing] = useState<number>(-1);
-  const [showPingTooltip, setShowPingTooltip] = useState(false);
+  const [diagnosticsStatus, setDiagnosticsStatus] = useState<string | null>(null);
   const [isCopied, setIsCopied] = useState(false);
 
   const [isIdle, setIsIdle] = useState(false);
@@ -709,6 +750,8 @@ export default function App() {
   const idleTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const settingsSaveTimerRef = useRef<NodeJS.Timeout | null>(null);
   const settingsLoadedRef = useRef(false);
+  const lastSyncedSettingsRef = useRef<string | null>(null);
+  const lastSyncedUserVolumesRef = useRef<string | null>(null);
   const credentialsRef = useRef<{ login: string; password: string }>({ login: '', password: '' });
   const initCompleteRef = useRef(false);
   const isLoggingOutRef = useRef(false);
@@ -721,51 +764,6 @@ export default function App() {
   const attemptAutoLoginRef = useRef<() => void>(() => { });
   const loginInputRef = useRef<HTMLInputElement>(null);
   const passwordInputRef = useRef<HTMLInputElement>(null);
-  const authOverlayRef = useRef<HTMLDivElement>(null);
-  const authCardRef = useRef<HTMLDivElement>(null);
-  const authErrorRef = useRef<HTMLParagraphElement>(null);
-  const prevAuthStepRef = useRef<'login' | 'confirm' | 'setup' | null>(null);
-  const prevAuthErrorRef = useRef<string>('');
-  useEffect(() => {
-    if (isAuth) return;
-    const overlay = authOverlayRef.current;
-    const card = authCardRef.current;
-    if (overlay) void play(overlay, { opacity: [0, 1], duration: DUR.base, ease: EASE });
-    if (card) {
-      void enter(card, { y: 16, scale: 0.96, duration: 500 });
-      const kids = Array.from(card.children) as HTMLElement[];
-      if (kids.length) {
-        if (prefersReducedMotion()) utils.set(kids, { opacity: 1, translateY: 0 });
-        else {
-          utils.set(kids, { opacity: 0, translateY: 8 });
-          animate(kids, { opacity: [0, 1], translateY: [8, 0], duration: DUR.slow, ease: EASE, delay: stagger(60, { start: 260 }) });
-        }
-      }
-    }
-  }, [isAuth]);
-  useLayoutEffect(() => {
-    const card = authCardRef.current;
-    const prev = prevAuthStepRef.current;
-    prevAuthStepRef.current = authStep;
-    if (prev === null || prev === authStep || !card) return;
-    const order = ['login', 'confirm', 'setup'];
-    const dir = order.indexOf(authStep) > order.indexOf(prev) ? 24 : -24;
-    if (prefersReducedMotion()) { utils.set(card, { translateX: 0, opacity: 1 }); return; }
-    utils.set(card, { translateX: dir, opacity: 0 });
-    void play(card, { translateX: [dir, 0], opacity: [0, 1], duration: DUR.base, ease: EASE });
-  }, [authStep]);
-  useEffect(() => {
-    const el = authErrorRef.current;
-    const prev = prevAuthErrorRef.current;
-    prevAuthErrorRef.current = error;
-    if (!error || error === prev) return;
-    if (el) {
-      if (prefersReducedMotion()) utils.set(el, { opacity: 1, translateY: 0 });
-      else { utils.set(el, { opacity: 0, translateY: -6 }); void play(el, { opacity: [0, 1], translateY: [-6, 0], duration: DUR.base, ease: EASE }); }
-    }
-    const card = authCardRef.current;
-    if (card && !prefersReducedMotion()) animate(card, { translateX: [0, -8, 8, -6, 6, 0], duration: 400, ease: EASE_OUT });
-  }, [error]);
 
   const [controlsShake, setControlsShake] = useState(false);
   const [adminBlockToast, setAdminBlockToast] = useState<string | null>(null);
@@ -818,6 +816,36 @@ export default function App() {
     echoCancellation: webrtc.isEchoCancellationEnabled(),
     suppressionStrength: webrtc.getSuppressionStrength(),
     ultraLowLatency: webrtc.isUltraLowLatency()
+  });
+
+  const serializeAudioSettings = (s: {
+    inputVolume: number;
+    outputVolume: number;
+    selectedInput: string;
+    selectedOutput: string;
+    noiseSuppression: boolean;
+    language: string;
+    micThresholdMode: 'auto' | 'manual';
+    manualThresholdValue: number;
+    smartNoiseModel: SmartNoiseModel;
+    speechAnalyzer: boolean;
+    echoCancellation: boolean;
+    suppressionStrength: number;
+    ultraLowLatency: boolean;
+  }) => JSON.stringify({
+    inputVolume: s.inputVolume,
+    outputVolume: s.outputVolume,
+    selectedInput: s.selectedInput,
+    selectedOutput: s.selectedOutput,
+    noiseSuppression: s.noiseSuppression,
+    language: s.language,
+    micThresholdMode: s.micThresholdMode,
+    manualThresholdValue: s.manualThresholdValue,
+    smartNoiseModel: s.smartNoiseModel,
+    speechAnalyzer: s.speechAnalyzer,
+    echoCancellation: s.echoCancellation,
+    suppressionStrength: s.suppressionStrength,
+    ultraLowLatency: s.ultraLowLatency
   });
 
   useEffect(() => {
@@ -952,16 +980,26 @@ export default function App() {
     setIsLoginCopied(false);
     webrtc.setInputDevice('default');
     webrtc.setOutputDevice('default');
+    if (settingsSaveTimerRef.current) {
+      clearTimeout(settingsSaveTimerRef.current);
+      settingsSaveTimerRef.current = null;
+    }
+    if (userVolumesSaveTimerRef.current) {
+      clearTimeout(userVolumesSaveTimerRef.current);
+      userVolumesSaveTimerRef.current = null;
+    }
     settingsRef.current = {
       inputVolume: 100, outputVolume: 100,
       selectedInput: 'default', selectedOutput: 'default',
       noiseSuppression: true, language: i18n.language || 'ru',
-      openAtLogin: false, minimizeToTray: true,
+      openAtLogin: settingsRef.current.openAtLogin, minimizeToTray: settingsRef.current.minimizeToTray,
       micThresholdMode: 'auto', manualThresholdValue: -42,
       smartNoiseModel: 'rnnoise', speechAnalyzer: false,
       echoCancellation: true, suppressionStrength: 15,
       ultraLowLatency: false
     };
+    lastSyncedSettingsRef.current = serializeAudioSettings(settingsRef.current);
+    lastSyncedUserVolumesRef.current = JSON.stringify({});
     localStorage.removeItem('zabor_mic_calibrated');
     localStorage.removeItem('zabor_base_noise_floor');
     localStorage.removeItem('zabor_threshold_on');
@@ -981,6 +1019,14 @@ export default function App() {
     openAtLogin?: boolean;
     minimizeToTray?: boolean;
   }) => {
+    if (settingsSaveTimerRef.current) {
+      clearTimeout(settingsSaveTimerRef.current);
+      settingsSaveTimerRef.current = null;
+    }
+    if (userVolumesSaveTimerRef.current) {
+      clearTimeout(userVolumesSaveTimerRef.current);
+      userVolumesSaveTimerRef.current = null;
+    }
     const iv = s.inputVolume ?? 100;
     const ov = s.outputVolume ?? 100;
     setInputVolume(iv);
@@ -990,33 +1036,49 @@ export default function App() {
     const normalizedInput = rawInput === 'communications' ? 'default' : rawInput;
     const normalizedOutput = rawOutput === 'communications' ? 'default' : rawOutput;
     setSelectedInput(normalizedInput);
+    setSelectedOutput(normalizedOutput);
 
     if (s.ultraLowLatency !== undefined) {
       setUltraLowLatency(s.ultraLowLatency);
       webrtc.setUltraLowLatency(s.ultraLowLatency);
     }
 
-    if (webrtc.isUltraLowLatency()) {
+    const effectiveUltraLow = s.ultraLowLatency !== undefined ? s.ultraLowLatency : webrtc.isUltraLowLatency();
+    let effectiveNoiseSuppression = settingsRef.current.noiseSuppression;
+    let effectiveEchoCancellation = settingsRef.current.echoCancellation;
+    let effectiveSpeechAnalyzer = settingsRef.current.speechAnalyzer;
+
+    if (effectiveUltraLow) {
+      effectiveNoiseSuppression = false;
+      effectiveEchoCancellation = false;
+      effectiveSpeechAnalyzer = false;
       setNoiseSuppression(false);
       webrtc.setNoiseSuppression(false);
+      setEchoCancellationEnabled(false);
+      webrtc.setEchoCancellationEnabled(false);
+      setSpeechAnalyzerEnabled(false);
+      webrtc.setSpeechAnalyzerEnabled(false);
       try {
         const raw = localStorage.getItem('zabor_pre_ultra_low_settings');
         const prev = raw ? JSON.parse(raw) : {};
-        if (s.noiseSuppression !== undefined) prev.noiseSuppression = s.noiseSuppression;
-        if (s.echoCancellation !== undefined) prev.echoCancellation = s.echoCancellation;
-        if (s.speechAnalyzer !== undefined) prev.speechAnalyzer = s.speechAnalyzer;
+        if (s.noiseSuppression === true) prev.noiseSuppression = true;
+        if (s.echoCancellation === true) prev.echoCancellation = true;
+        if (s.speechAnalyzer === true) prev.speechAnalyzer = true;
         localStorage.setItem('zabor_pre_ultra_low_settings', JSON.stringify(prev));
       } catch { }
     } else {
       if (s.noiseSuppression !== undefined) {
+        effectiveNoiseSuppression = s.noiseSuppression;
         setNoiseSuppression(s.noiseSuppression);
         webrtc.setNoiseSuppression(s.noiseSuppression);
       }
       if (s.echoCancellation !== undefined) {
+        effectiveEchoCancellation = s.echoCancellation;
         setEchoCancellationEnabled(s.echoCancellation);
         webrtc.setEchoCancellationEnabled(s.echoCancellation);
       }
       if (s.speechAnalyzer !== undefined) {
+        effectiveSpeechAnalyzer = s.speechAnalyzer;
         setSpeechAnalyzerEnabled(s.speechAnalyzer);
         webrtc.setSpeechAnalyzerEnabled(s.speechAnalyzer);
       }
@@ -1065,6 +1127,7 @@ export default function App() {
         store.setUserVolume(userId, volume);
         webrtc.setUserVolume(userId, volume);
       });
+      lastSyncedUserVolumesRef.current = JSON.stringify(useAppStore.getState().userVolumes);
     }
 
     settingsRef.current = {
@@ -1072,18 +1135,19 @@ export default function App() {
       outputVolume: ov,
       selectedInput: normalizedInput,
       selectedOutput: normalizedOutput,
-      noiseSuppression: s.noiseSuppression !== undefined ? s.noiseSuppression : settingsRef.current.noiseSuppression,
+      noiseSuppression: effectiveNoiseSuppression,
       language: s.language ?? settingsRef.current.language,
       openAtLogin: s.openAtLogin ?? settingsRef.current.openAtLogin,
       minimizeToTray: s.minimizeToTray ?? settingsRef.current.minimizeToTray,
       micThresholdMode: mode,
       manualThresholdValue: val,
       smartNoiseModel: (s.smartNoiseModel && (s.smartNoiseModel === 'deepfilter' || s.smartNoiseModel === 'rnnoise')) ? s.smartNoiseModel : settingsRef.current.smartNoiseModel,
-      speechAnalyzer: s.speechAnalyzer !== undefined ? s.speechAnalyzer : settingsRef.current.speechAnalyzer,
-      echoCancellation: s.echoCancellation !== undefined ? s.echoCancellation : settingsRef.current.echoCancellation,
+      speechAnalyzer: effectiveSpeechAnalyzer,
+      echoCancellation: effectiveEchoCancellation,
       suppressionStrength: typeof s.suppressionStrength === 'number' ? s.suppressionStrength : settingsRef.current.suppressionStrength,
-      ultraLowLatency: s.ultraLowLatency !== undefined ? s.ultraLowLatency : settingsRef.current.ultraLowLatency
+      ultraLowLatency: effectiveUltraLow
     };
+    lastSyncedSettingsRef.current = serializeAudioSettings(settingsRef.current);
   }, []);
 
   const containerElRef = useRef<HTMLDivElement | null>(null);
@@ -1282,7 +1346,7 @@ export default function App() {
         setShowErrorText(false);
         setIsAuth(true);
         saveLocalCache();
-        setTimeout(() => { settingsLoadedRef.current = true; }, 1000);
+        settingsLoadedRef.current = true;
         setLoadingFadeOut(true);
         setTimeout(() => setAppLoading(false), 650);
         return;
@@ -1362,25 +1426,23 @@ export default function App() {
           clearTimeout(autoLoginRetryTimerRef.current);
           autoLoginRetryTimerRef.current = null;
         }
-        store.closeAllModals();
-        store.setIncomingCall(null);
-        store.setIncomingChannelInvite(null);
-        setContextMenu(null);
-        setShowInvitesPanel(false);
         signalRService.stopRingtone();
 
         if (!disconnectTimerRef.current) {
           disconnectTimerRef.current = setTimeout(() => {
+            store.closeAllModals();
+            store.setIncomingCall(null);
+            store.setIncomingChannelInvite(null);
+            setContextMenu(null);
+            setShowInvitesPanel(false);
             setShowReconnectingOverlay(true);
             setShowErrorText(true);
-          }, 3000);
+          }, 5000);
         }
       }
     });
-    const unsubPing = signalRService.onPingUpdate(setPing);
     return () => {
       unsubConnection();
-      unsubPing();
       if (disconnectTimerRef.current) clearTimeout(disconnectTimerRef.current);
     };
   }, [isAuth, attemptAutoLogin, store.closeAllModals, store.setIncomingCall, store.setIncomingChannelInvite]);
@@ -1407,7 +1469,7 @@ export default function App() {
         }
       } catch { }
 
-      const micPromise = webrtc.prewarmLocalStream().catch(err => {
+      const micPromise = webrtc.getAudioDevices().then(() => true).catch(err => {
         console.warn('[Calibration] Mic calibration failed on startup:', err);
         return false;
       });
@@ -1485,7 +1547,7 @@ export default function App() {
         setIsAuth(true);
 
         saveLocalCache();
-        setTimeout(() => { settingsLoadedRef.current = true; }, 1000);
+        settingsLoadedRef.current = true;
 
         initCompleteRef.current = true;
         await safeAwaitMic();
@@ -1624,10 +1686,14 @@ export default function App() {
 
   useEffect(() => {
     if (!settingsLoadedRef.current || !isAuth) return;
+    const serialized = serializeAudioSettings(settingsRef.current);
+    if (serialized === lastSyncedSettingsRef.current) return;
+    lastSyncedSettingsRef.current = serialized;
 
     saveLocalCache();
     if (settingsSaveTimerRef.current) clearTimeout(settingsSaveTimerRef.current);
     settingsSaveTimerRef.current = setTimeout(() => {
+      settingsSaveTimerRef.current = null;
       const s = settingsRef.current;
       void signalRService.saveAudioSettings({
         inputVolume: s.inputVolume,
@@ -1658,10 +1724,35 @@ export default function App() {
   }, [autoLaunch, minimizeToTray, isAuth, saveLocalCache]);
 
   useEffect(() => {
+    if (!isAuth) {
+      setDesktopSettingsLoaded(false);
+      return;
+    }
+    let cancelled = false;
+    const getAutoLaunch = window.windowControls?.getAutoLaunch;
+    const getMinimizeToTray = window.windowControls?.getMinimizeToTray;
+    if (!getAutoLaunch && !getMinimizeToTray) {
+      setDesktopSettingsLoaded(true);
+      return;
+    }
+    Promise.allSettled([
+      getAutoLaunch ? getAutoLaunch().then(v => { if (!cancelled) setAutoLaunch(v); }) : Promise.resolve(),
+      getMinimizeToTray ? getMinimizeToTray().then(v => { if (!cancelled) setMinimizeToTray(v); }) : Promise.resolve()
+    ]).then(() => {
+      if (!cancelled) setDesktopSettingsLoaded(true);
+    });
+    return () => { cancelled = true; };
+  }, [isAuth]);
+
+  useEffect(() => {
     if (!settingsLoadedRef.current || !isAuth) return;
+    const serializedVolumes = JSON.stringify(store.userVolumes);
+    if (serializedVolumes === lastSyncedUserVolumesRef.current) return;
+    lastSyncedUserVolumesRef.current = serializedVolumes;
 
     if (userVolumesSaveTimerRef.current) clearTimeout(userVolumesSaveTimerRef.current);
     userVolumesSaveTimerRef.current = setTimeout(() => {
+      userVolumesSaveTimerRef.current = null;
       const s = settingsRef.current;
       void signalRService.saveAudioSettings({
         inputVolume: s.inputVolume,
@@ -1687,6 +1778,10 @@ export default function App() {
       if (settingsSaveTimerRef.current) {
         clearTimeout(settingsSaveTimerRef.current);
         settingsSaveTimerRef.current = null;
+        if (userVolumesSaveTimerRef.current) {
+          clearTimeout(userVolumesSaveTimerRef.current);
+          userVolumesSaveTimerRef.current = null;
+        }
         const s = settingsRef.current;
         void signalRService.saveAudioSettings({
           inputVolume: s.inputVolume,
@@ -1705,6 +1800,26 @@ export default function App() {
           ultraLowLatency: s.ultraLowLatency
         });
         saveLocalCache();
+      } else if (userVolumesSaveTimerRef.current) {
+        clearTimeout(userVolumesSaveTimerRef.current);
+        userVolumesSaveTimerRef.current = null;
+        const s = settingsRef.current;
+        void signalRService.saveAudioSettings({
+          inputVolume: s.inputVolume,
+          outputVolume: s.outputVolume,
+          selectedInput: s.selectedInput,
+          selectedOutput: s.selectedOutput,
+          noiseSuppression: s.noiseSuppression,
+          userVolumes: useAppStore.getState().userVolumes,
+          language: s.language,
+          micThresholdMode: s.micThresholdMode,
+          manualThresholdValue: s.manualThresholdValue,
+          smartNoiseModel: s.smartNoiseModel,
+          speechAnalyzer: s.speechAnalyzer,
+          echoCancellation: s.echoCancellation,
+          suppressionStrength: s.suppressionStrength,
+          ultraLowLatency: s.ultraLowLatency
+        });
       }
     };
     const unsub = window.windowControls?.onBeforeQuit?.(flushSettings);
@@ -1794,13 +1909,55 @@ export default function App() {
     return "";
   }, [t]);
 
-  const getPingColor = useCallback(() => {
-    if (ping < 0) return '#ef4444';
-    if (ping < 50) return '#22c55e';
-    if (ping < 100) return '#84cc16';
-    if (ping < 200) return '#eab308';
-    return '#ef4444';
-  }, [ping]);
+  const handleSaveBugReportLogs = useCallback(async () => {
+    try {
+      const invoke = window.__TAURI__?.core?.invoke;
+      if (!invoke) {
+        setDiagnosticsStatus(t('bugReport.failed'));
+        return;
+      }
+      await invoke<string>('export_diagnostic_buffer');
+      setDiagnosticsStatus(t('bugReport.saved'));
+    } catch {
+      setDiagnosticsStatus(t('bugReport.failed'));
+    }
+  }, [t]);
+
+  const handleSendBugReportLogs = useCallback(async () => {
+    if (isSendingBugReport) return;
+    setIsSendingBugReport(true);
+    setDiagnosticsStatus(t('bugReport.sending'));
+    try {
+      const invoke = window.__TAURI__?.core?.invoke;
+      if (!invoke) {
+        setDiagnosticsStatus(t('bugReport.sendFailed'));
+        return;
+      }
+      const trimmedNote = bugReportNote.trim();
+      const result = await invoke<{ ok?: boolean; issueNumber?: number | null }>('send_bug_report', {
+        note: trimmedNote.length > 0 ? trimmedNote : null,
+      });
+      if (result?.issueNumber) {
+        setDiagnosticsStatus(t('bugReport.sentWithNumber', { number: result.issueNumber }));
+      } else {
+        setDiagnosticsStatus(t('bugReport.sent'));
+      }
+      setBugReportNote('');
+    } catch (error) {
+      const code = typeof error === 'string' ? error : '';
+      if (code === 'bug-report-rate-limited') {
+        setDiagnosticsStatus(t('bugReport.rateLimited'));
+      } else if (code === 'bug-report-disabled') {
+        setDiagnosticsStatus(t('bugReport.disabled'));
+      } else if (code === 'bug-report-upstream-failed') {
+        setDiagnosticsStatus(t('bugReport.upstreamFailed'));
+      } else {
+        setDiagnosticsStatus(t('bugReport.sendFailed'));
+      }
+    } finally {
+      setIsSendingBugReport(false);
+    }
+  }, [bugReportNote, isSendingBugReport, t]);
 
   const handleCopyUsername = useCallback(() => {
     if (store.currentUser?.username) {
@@ -1829,106 +1986,150 @@ export default function App() {
     }
   }, [authStep, fetchCaptcha]);
 
-  const handleAuth = useCallback(async () => {
-    if (authInFlightRef.current) return;
+  const handleCheckLoginAvailability = useCallback(async (username: string): Promise<LoginAvailabilityResult> => {
+    try {
+      const connected = await signalRService.connect();
+      if (!connected) return { status: 'offline' };
+      const exists = await signalRService.checkUserExists(username);
+      if (signalRService.lastAuthThrottleMessage) {
+        return { status: 'throttled', message: signalRService.lastAuthThrottleMessage };
+      }
+      return { status: exists ? 'taken' : 'available' };
+    } catch {
+      return { status: 'offline' };
+    }
+  }, []);
+
+  const handleLoginSubmit = useCallback(async (): Promise<'ok' | 'not_found' | 'invalid_password' | 'error'> => {
+    if (authInFlightRef.current) return 'error';
     setError('');
     const loginErr = validateInput(login);
     const passErr = validateInput(password);
-    if (loginErr) { setError(`${t('auth.login', 'логин')}: ${loginErr}`); return; }
-    if (passErr && authStep === 'login') { setError(`${t('auth.password', 'пароль')}: ${passErr}`); return; }
-    if (authStep === 'setup') {
-      const nameErr = validateName(displayName);
-      if (nameErr) { setError(nameErr); return; }
-      if (!captchaAnswer.trim()) { setError(t('validation.captchaRequired', 'введите код с картинки')); return; }
-    }
+    if (loginErr) { setError(`${t('auth.login', 'логин')}: ${loginErr}`); return 'error'; }
+    if (passErr) { setError(`${t('auth.password', 'пароль')}: ${passErr}`); return 'error'; }
 
     authInFlightRef.current = true;
     setIsLoading(true);
     try {
       const connected = await signalRService.connect();
-      if (!connected) { setError(t('validation.connectionError', 'ошибка подключения к серверу')); return; }
+      if (!connected) { setError(t('validation.connectionError', 'ошибка подключения к серверу')); return 'error'; }
 
-      if (authStep === 'login') {
-        const exists = await signalRService.checkUserExists(login);
-        if (signalRService.lastAuthThrottleMessage) {
-          setError(signalRService.lastAuthThrottleMessage);
-          return;
-        }
-        if (exists) {
-          settingsLoadedRef.current = false;
-          resetToDefaults();
-
-          const loginResult = await signalRService.login(login, password);
-          if (loginResult === 'ok') {
-            const [serverSettings, jokeText] = await Promise.all([
-              signalRService.loadAudioSettings(),
-              signalRService.getJokeOfTheDay().catch(() => '__NO_JOKE__')
-            ]);
-
-            if (serverSettings) applySettings(serverSettings);
-            setJoke(jokeText || '__NO_JOKE__');
-            setServerConnected(true);
-            setIsAuth(true);
-            credentialsRef.current = { login, password };
-
-            saveLocalCache();
-            setTimeout(() => { settingsLoadedRef.current = true; }, 1000);
-
-          } else if (loginResult === 'throttled') {
-            setError(signalRService.lastAuthThrottleMessage ?? t('validation.networkError', 'ошибка сети, попробуйте ещё раз'));
-          } else if (loginResult === 'invalid') {
-            setError(t('validation.invalidPassword', 'неверный пароль!'));
-          } else {
-            setError(t('validation.networkError', 'ошибка сети, попробуйте ещё раз'));
-          }
-        } else {
-          setAuthStep('confirm');
-        }
-      } else if (authStep === 'setup') {
-        settingsLoadedRef.current = false;
-
-        const success = await signalRService.register(
-          login, password, displayName.trim(), avatarBase64, avatarColor, captchaData?.id, captchaAnswer.trim()
-        );
-        if (success) {
-          resetToDefaults();
-          const jokeText = await signalRService.getJokeOfTheDay().catch(() => '__NO_JOKE__');
-
-          setJoke(jokeText || '__NO_JOKE__');
-          setServerConnected(true);
-          setIsAuth(true);
-          credentialsRef.current = { login, password };
-
-          saveLocalCache();
-          setTimeout(() => { settingsLoadedRef.current = true; }, 1000);
-
-        } else {
-          setCaptchaAnswer('');
-          fetchCaptcha();
-          if (signalRService.lastRegisterError === 'CAPTCHA_INVALID') {
-            setError(t('validation.invalidCaptcha', 'неверный код с картинки'));
-          } else if (signalRService.lastRegisterError === 'CAPTCHA_EXPIRED') {
-            setError(t('validation.expiredCaptcha', 'код устарел, обновите картинку'));
-          } else if (signalRService.lastRegisterError === 'CAPTCHA_REQUIRED') {
-            setError(t('validation.captchaRequired', 'введите код с картинки'));
-          } else {
-            setError(signalRService.lastAuthThrottleMessage ?? t('validation.registerError', 'ошибка регистрации'));
-          }
-        }
+      const exists = await signalRService.checkUserExists(login);
+      if (signalRService.lastAuthThrottleMessage) {
+        setError(signalRService.lastAuthThrottleMessage);
+        return 'error';
       }
+      if (!exists) {
+        return 'not_found';
+      }
+
+      settingsLoadedRef.current = false;
+      resetToDefaults();
+
+      const loginResult = await signalRService.login(login, password);
+      if (loginResult === 'ok') {
+        const [serverSettings, jokeText] = await Promise.all([
+          signalRService.loadAudioSettings(),
+          signalRService.getJokeOfTheDay().catch(() => '__NO_JOKE__')
+        ]);
+
+        if (serverSettings) applySettings(serverSettings);
+        setJoke(jokeText || '__NO_JOKE__');
+        setServerConnected(true);
+        setIsAuth(true);
+        credentialsRef.current = { login, password };
+
+        saveLocalCache();
+        settingsLoadedRef.current = true;
+        return 'ok';
+      }
+      if (loginResult === 'throttled') {
+        setError(signalRService.lastAuthThrottleMessage ?? t('validation.networkError', 'ошибка сети, попробуйте ещё раз'));
+        return 'error';
+      }
+      if (loginResult === 'invalid') {
+        setError(t('validation.invalidPassword', 'неверный пароль!'));
+        return 'invalid_password';
+      }
+      setError(t('validation.networkError', 'ошибка сети, попробуйте ещё раз'));
+      return 'error';
     } catch {
-      if (authStep === 'setup') {
-        setCaptchaAnswer('');
-      }
       setError(t('validation.connectError', 'ошибка подключения'));
+      return 'error';
     } finally {
       setIsLoading(false);
       authInFlightRef.current = false;
     }
-  }, [login, password, authStep, displayName, avatarBase64, avatarColor,
-    captchaData, captchaAnswer, fetchCaptcha,
-    validateInput, validateName, saveLocalCache, softClearCache,
-    resetToDefaults, applySettings, t]);
+  }, [login, password, validateInput, saveLocalCache, resetToDefaults, applySettings, t]);
+
+  const handleRegisterSubmit = useCallback(async (): Promise<'ok' | 'login_taken' | 'captcha_error' | 'error'> => {
+    if (authInFlightRef.current) return 'error';
+    setError('');
+    const loginErr = validateInput(login);
+    const passErr = validateInput(password);
+    if (loginErr) { setError(`${t('auth.login', 'логин')}: ${loginErr}`); return 'error'; }
+    if (passErr) { setError(`${t('auth.password', 'пароль')}: ${passErr}`); return 'error'; }
+    const nameErr = validateName(displayName);
+    if (nameErr) { setError(nameErr); return 'error'; }
+    if (!captchaAnswer.trim()) { setError(t('validation.captchaRequired', 'введите код с картинки')); return 'captcha_error'; }
+
+    authInFlightRef.current = true;
+    setIsLoading(true);
+    try {
+      const connected = await signalRService.connect();
+      if (!connected) { setError(t('validation.connectionError', 'ошибка подключения к серверу')); return 'error'; }
+
+      settingsLoadedRef.current = false;
+      const success = await signalRService.register(
+        login, password, displayName.trim(), avatarBase64, avatarColor, captchaData?.id, captchaAnswer.trim()
+      );
+      if (success) {
+        resetToDefaults();
+        const jokeText = await signalRService.getJokeOfTheDay().catch(() => '__NO_JOKE__');
+
+        setJoke(jokeText || '__NO_JOKE__');
+        setServerConnected(true);
+        setIsAuth(true);
+        credentialsRef.current = { login, password };
+
+        saveLocalCache();
+        settingsLoadedRef.current = true;
+        return 'ok';
+      }
+
+      setCaptchaAnswer('');
+      fetchCaptcha();
+      if (signalRService.lastRegisterError === 'CAPTCHA_INVALID') {
+        setError(t('validation.invalidCaptcha', 'неверный код с картинки'));
+        return 'captcha_error';
+      }
+      if (signalRService.lastRegisterError === 'CAPTCHA_EXPIRED') {
+        setError(t('validation.expiredCaptcha', 'код устарел, обновите картинку'));
+        return 'captcha_error';
+      }
+      if (signalRService.lastRegisterError === 'CAPTCHA_REQUIRED') {
+        setError(t('validation.captchaRequired', 'введите код с картинки'));
+        return 'captcha_error';
+      }
+      if (signalRService.lastAuthThrottleMessage) {
+        setError(signalRService.lastAuthThrottleMessage);
+        return 'error';
+      }
+      const existsNow = await signalRService.checkUserExists(login).catch(() => false);
+      if (existsNow && !signalRService.lastAuthThrottleMessage) {
+        return 'login_taken';
+      }
+      setError(t('validation.registerError', 'ошибка регистрации'));
+      return 'error';
+    } catch {
+      setCaptchaAnswer('');
+      setError(t('validation.connectError', 'ошибка подключения'));
+      return 'error';
+    } finally {
+      setIsLoading(false);
+      authInFlightRef.current = false;
+    }
+  }, [login, password, displayName, avatarBase64, avatarColor, captchaData, captchaAnswer, fetchCaptcha, validateInput, validateName, saveLocalCache, resetToDefaults, t]);
 
   const handleManualCalibration = useCallback(async () => {
     if (isCalibrating || !webrtc.isCalibrationAvailable()) return;
@@ -2308,6 +2509,34 @@ export default function App() {
     signalRService.declineChannelInvite(channelId);
   }, []);
 
+  const handleAcceptChannelCall = useCallback(async (channelId: string) => {
+    const current = useAppStore.getState();
+    if (current.channelInvites.some(invite => invite.channelId === channelId)) {
+      const accepted = await signalRService.acceptChannelInvite(channelId);
+      if (!accepted) return;
+      const latest = useAppStore.getState();
+      latest.setChannelInvites(latest.channelInvites.filter(invite => invite.channelId !== channelId));
+    }
+    const latest = useAppStore.getState();
+    if (latest.currentChannelId || latest.currentCallUser) {
+      latest.setPendingChannelSwitch(channelId);
+      latest.setModal('channelSwitch', true);
+      return;
+    }
+    const status = await signalRService.joinChannel(channelId);
+    reportChannelJoinStatus(status, channelId);
+  }, [reportChannelJoinStatus]);
+
+  const handleDeclineChannelCall = useCallback((channelId: string) => {
+    const current = useAppStore.getState();
+    current.setModal('incomingChannelInvite', false);
+    current.setIncomingChannelInvite(null);
+    signalRService.stopRingtone();
+    if (current.channelInvites.some(invite => invite.channelId === channelId)) {
+      signalRService.declineChannelInvite(channelId);
+    }
+  }, []);
+
   const handleInviteToChannel = useCallback(async (friendId: string) => {
     const ch = store.selectedChannelForInvite;
     if (!ch) return;
@@ -2330,17 +2559,24 @@ export default function App() {
     const cached = currentStore.channelMembersCache[ch.id];
     currentStore.setChannelMembers(cached || []);
     currentStore.setModal('channelMembers', true);
+    setChannelMembersError(false);
     setIsChannelMembersLoading(!cached);
 
     try {
       const members = await signalRService.getChannelMembersList(ch.id);
       const latestStore = useAppStore.getState();
-      if (requestId === membersRequestIdRef.current && latestStore.selectedChannelForMembers?.id === ch.id && Array.isArray(members)) {
-        latestStore.setChannelMembers(members);
-        latestStore.setChannelMembersCache(ch.id, members);
+      if (requestId === membersRequestIdRef.current && latestStore.selectedChannelForMembers?.id === ch.id) {
+        if (Array.isArray(members)) {
+          setChannelMembersError(false);
+          latestStore.setChannelMembers(members);
+          latestStore.setChannelMembersCache(ch.id, members);
+        } else if (!cached) {
+          setChannelMembersError(true);
+        }
       }
     } catch (e) {
       console.error("Failed to sync channel members", e);
+      if (requestId === membersRequestIdRef.current && !cached) setChannelMembersError(true);
     } finally {
       if (requestId === membersRequestIdRef.current) setIsChannelMembersLoading(false);
     }
@@ -2436,7 +2672,10 @@ export default function App() {
   }, [store.currentUser, showAdminBlockFeedback]);
 
   const handleAcceptCall = useCallback(async () => {
-    if (store.incomingCall) await signalRService.acceptCall(store.incomingCall.callerId);
+    if (store.incomingCall) {
+      setCallView('full');
+      await signalRService.acceptCall(store.incomingCall.callerId);
+    }
   }, [store.incomingCall]);
 
   const handleDeclineCall = useCallback(async () => {
@@ -2524,6 +2763,7 @@ export default function App() {
   }, [store]);
 
   const openMyAchievements = useCallback(async () => {
+    store.setAchievementsError(false);
     store.setAchievementsData(null);
     store.setAchievementsViewUserId(null);
     store.setModal('achievements', true);
@@ -2532,6 +2772,7 @@ export default function App() {
   }, []);
 
   const openUserAchievements = useCallback(async (userId: string) => {
+    store.setAchievementsError(false);
     store.setAchievementsData(null);
     store.setAchievementsViewUserId(userId);
     store.setModal('achievements', true);
@@ -2558,21 +2799,17 @@ export default function App() {
     try {
       const result = await webrtc.handleAudioDeviceChange();
       setAudioDevices({ inputs: result.inputs, outputs: result.outputs });
-      setSelectedInput(result.inputDeviceId);
-      setSelectedOutput(result.outputDeviceId);
+      if (result.inputs.length > 0) setSelectedInput(result.inputDeviceId);
+      if (result.outputs.length > 0) setSelectedOutput(result.outputDeviceId);
     } catch (error) {
       console.warn('[Audio] Failed to validate audio devices:', error);
     }
   }, []);
 
   useEffect(() => {
+    if (!isAuth) return;
     void loadDevices();
-  }, [loadDevices]);
-
-  useEffect(() => {
-    if (!store.modals.settings) return;
-    void loadDevices();
-  }, [store.modals.settings, loadDevices]);
+  }, [isAuth, loadDevices]);
 
   useEffect(() => {
     let deviceChangeTimer: NodeJS.Timeout | null = null;
@@ -2684,12 +2921,12 @@ export default function App() {
     } catch { return '#C81E70'; }
   }, [rgbToHsl, hslToRgb]);
 
-  const applyCrop = useCallback(() => {
-    if (!imgRef.current) return;
+  const applyCrop = useCallback(async () => {
+    if (!imgRef.current || isCompressingAvatar) return;
     const img = imgRef.current;
 
-    const scaleFactor = 2;
-    const targetSize = 200 * scaleFactor;
+    const targetSize = 256;
+    const scaleFactor = targetSize / 200;
     const canvas = document.createElement('canvas');
     canvas.width = targetSize;
     canvas.height = targetSize;
@@ -2714,11 +2951,29 @@ export default function App() {
     let base64: string;
 
     if (cropGifDataUrl) {
-
-      base64 = packGif(cropGifDataUrl, cropScale, cropPos.x, cropPos.y);
+      setIsCompressingAvatar(true);
+      try {
+        const invoke = window.__TAURI__?.core?.invoke;
+        let optimized = cropGifDataUrl;
+        if (invoke) {
+          optimized = await invoke<string>('compress_gif_avatar', { dataUrl: cropGifDataUrl });
+        }
+        base64 = packGif(optimized, cropScale, cropPos.x, cropPos.y);
+      } catch (error) {
+        const code = typeof error === 'string' ? error : '';
+        alert(code === 'avatar-too-large' ? t('common.avatarTooLarge') : t('common.avatarCompressFailed'));
+        return;
+      } finally {
+        setIsCompressingAvatar(false);
+      }
     } else {
+      const webp = canvas.toDataURL('image/webp', 0.85);
+      base64 = webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/png');
+    }
 
-      base64 = canvas.toDataURL('image/png');
+    if (base64.length > 1_500_000) {
+      alert(t('common.avatarTooLarge'));
+      return;
     }
 
     if (cropContext === 'setup') {
@@ -2730,7 +2985,7 @@ export default function App() {
     }
     setCropGifDataUrl(null);
     setShowCropper(false);
-  }, [cropScale, cropPos, cropContext, cropGifDataUrl, getDominantColor]);
+  }, [cropScale, cropPos, cropContext, cropGifDataUrl, getDominantColor, isCompressingAvatar, t]);
 
   const onFileChange = useCallback((e: React.ChangeEvent<HTMLInputElement>, context: 'setup' | 'profile') => {
     if (e.target.files?.[0]) {
@@ -2851,10 +3106,11 @@ export default function App() {
               {t('common.cancel')}
             </button>
             <button
-              onClick={applyCrop}
-              className="flex-1 py-3 bg-primary/90 text-white font-bold rounded-xl hover:opacity-90 transition-opacity"
+              disabled={isCompressingAvatar}
+              onClick={() => { void applyCrop(); }}
+              className="flex-1 py-3 bg-primary/90 text-white font-bold rounded-xl hover:opacity-90 disabled:opacity-50 transition-opacity"
             >
-              {t('common.apply')}
+              {isCompressingAvatar ? t('common.loading') : t('common.apply')}
             </button>
           </div>
         </div>
@@ -2898,108 +3154,39 @@ export default function App() {
     <>
       <div id="mouse-glow" />
       {!isAuth && (
-        <div ref={authOverlayRef} className="fixed inset-0 z-[100000] flex flex-col bg-appBg text-textMain select-none" style={{ opacity: 0, willChange: 'opacity' }}>
-          <TitleBar />
-          <div className="flex-1 flex items-center justify-center p-4">
-            {authStep === 'login' && (
-              <div ref={authCardRef} className="glass-modal p-10 w-[400px] flex flex-col">
-                <h1 className="text-4xl font-black text-center mb-8 tracking-wider text-white">zabor</h1>
-                <label className="text-xs font-bold text-textMuted mb-2 tracking-wider">{t('auth.login')}</label>
-                <input
-                  ref={loginInputRef}
-                  type="text"
-                  value={login}
-                  onChange={e => setLogin(e.target.value)}
-                  disabled={isLoading}
-                  maxLength={25}
-                  className="glass-field text-white rounded-xl p-3 mb-4 outline-none focus:ring-2 focus:ring-primary disabled:opacity-60 disabled:cursor-not-allowed"
-                />
-                <label className="text-xs font-bold text-textMuted mb-2 tracking-wider">{t('auth.password')}</label>
-                <div className="relative mb-6">
-                  <input
-                    ref={passwordInputRef}
-                    type={showPassword ? 'text' : 'password'}
-                    value={password}
-                    onChange={e => setPassword(e.target.value)}
-                    disabled={isLoading}
-                    maxLength={25}
-                    onKeyDown={e => e.key === 'Enter' && handleAuth()}
-                    className="w-full glass-field text-white rounded-xl p-3 outline-none focus:ring-2 focus:ring-primary pr-10 disabled:opacity-60 disabled:cursor-not-allowed"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword(!showPassword)}
-                    disabled={isLoading}
-                    title={showPassword ? t('settings.privacy.hidePassword', 'скрыть пароль') : t('settings.privacy.showPassword', 'показать пароль')}
-                    className="absolute right-3 top-3 text-textMuted hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                  >
-                    {showPassword ? <EyeOff weight="bold" size={20} /> : <Eye weight="bold" size={20} />}
-                  </button>
-                </div>
-                {error && <p ref={authErrorRef} className="text-danger text-sm mb-4 text-center font-medium">{error}</p>}
-                <button onClick={handleAuth} disabled={isLoading} className="bg-primary/90 text-white font-bold py-3 rounded-xl disabled:opacity-50 hover:opacity-90 transition-opacity">{isLoading ? t('auth.loading') : t('auth.continue')}</button>
-              </div>
-            )}
-            {authStep === 'confirm' && (
-              <div ref={authCardRef} className="glass-modal p-8 w-[400px] text-center">
-                <h2 className="text-2xl font-bold mb-4 text-white">{t('auth.accountNotFound')}</h2>
-                <p className="text-textMuted mb-8">{t('auth.createNewProfile')}</p>
-                <div className="flex gap-4">
-                  <button onClick={() => setAuthStep('login')} className="flex-1 bg-surface/70 text-white py-3 rounded-xl font-bold hover:bg-surfaceHover/80 transition-colors">{t('auth.no')}</button>
-                  <button onClick={() => { setAuthStep('setup'); setDisplayName(login); setCaptchaAnswer(''); }} className="flex-1 bg-primary/90 text-white py-3 rounded-xl font-bold hover:opacity-90 transition-opacity">{t('auth.yes')}</button>
-                </div>
-              </div>
-            )}
-            {authStep === 'setup' && (
-              <div ref={authCardRef} className="glass-modal p-8 w-[400px] flex flex-col">
-                <h1 className="text-2xl font-bold text-center mb-1 text-white">{t('auth.createProfile')}</h1>
-                <p className="text-sm text-textMuted text-center mb-5">{t('auth.howOthersSeeYou')}</p>
-                <label className="w-[88px] h-[88px] rounded-full mx-auto mb-5 flex items-center justify-center cursor-pointer relative hover:opacity-80 transition-opacity">
-                  {avatarBase64 ? <AvatarImg src={avatarBase64} size={88} bgColor={avatarColor} /> : <div className="w-full h-full rounded-full flex items-center justify-center" style={{ backgroundColor: avatarColor }}><Camera weight="bold" size={28} className="text-white" /></div>}
-                  <input type="file" accept="image/*" className="hidden" onChange={e => onFileChange(e, 'setup')} />
-                </label>
-                <label className="text-xs font-bold text-textMuted mb-1.5 tracking-wider">{t('auth.displayName')}</label>
-                <input type="text" value={displayName} onChange={e => setDisplayName(e.target.value)} disabled={isLoading} onKeyDown={e => e.key === 'Enter' && handleAuth()} maxLength={20} placeholder={t('auth.max20chars')} className="glass-field text-white rounded-xl p-3 mb-4 outline-none focus:ring-2 focus:ring-primary disabled:opacity-60 disabled:cursor-not-allowed" />
-                <label className="text-xs font-bold text-textMuted mb-1.5 tracking-wider">{t('auth.captcha')}</label>
-                <div className="flex gap-2 items-center mb-6 w-full">
-                  <input
-                    type="text"
-                    value={captchaAnswer}
-                    onChange={e => setCaptchaAnswer(e.target.value.toUpperCase())}
-                    disabled={isLoading}
-                    maxLength={8}
-                    placeholder={t('auth.captchaPlaceholder')}
-                    onKeyDown={e => e.key === 'Enter' && handleAuth()}
-                    className="glass-field flex-1 min-w-0 text-white rounded-xl h-[52px] px-3 outline-none focus:ring-2 focus:ring-primary tracking-widest text-center uppercase font-mono font-bold text-base disabled:opacity-60 disabled:cursor-not-allowed"
-                  />
-                  <div
-                    onClick={!isCaptchaLoading && !isLoading ? fetchCaptcha : undefined}
-                    title={t('auth.refreshCaptcha')}
-                    className="w-[154px] h-[52px] px-2.5 rounded-xl bg-surface/60 hover:bg-surfaceHover/80 border border-white/[0.07] border-t-white/[0.14] flex items-center justify-between cursor-pointer select-none active:scale-[0.98] transition-transform shrink-0 group"
-                  >
-                    <div className="w-[112px] h-9 flex items-center justify-center shrink-0 overflow-hidden">
-                      {captchaData?.imageBase64 ? (
-                        <img
-                          src={captchaData.imageBase64}
-                          alt={t('auth.captcha')}
-                          className={`h-9 w-[112px] object-contain pointer-events-none select-none transition-opacity duration-150 ${isCaptchaLoading ? 'opacity-30' : 'opacity-100'}`}
-                        />
-                      ) : isCaptchaLoading ? (
-                        <div className="w-4 h-4 border-2 border-primary border-t-transparent rounded-full animate-spin" />
-                      ) : (
-                        <span className="text-xs text-textMuted px-1">{t('validation.connectError')}</span>
-                      )}
-                    </div>
-                    <ArrowsClockwise weight="bold" size={16} className={`text-textMuted group-hover:text-white transition-colors shrink-0 ${isCaptchaLoading ? 'animate-spin text-primary' : ''}`} />
-                  </div>
-                </div>
-                {error && <p ref={authErrorRef} className="text-danger text-sm mb-4 text-center font-medium">{error}</p>}
-                <button onClick={handleAuth} disabled={isLoading} className="bg-primary/90 text-white font-bold py-3 rounded-xl disabled:opacity-50 hover:opacity-90 active:scale-[0.98] transition-all">{isLoading ? t('auth.creating') : t('auth.create')}</button>
-              </div>
-            )}
-            {renderCropper()}
-          </div>
-        </div>
+        <AuthScreen
+          authStep={authStep}
+          setAuthStep={setAuthStep}
+          login={login}
+          setLogin={setLogin}
+          password={password}
+          setPassword={setPassword}
+          showPassword={showPassword}
+          setShowPassword={setShowPassword}
+          displayName={displayName}
+          setDisplayName={setDisplayName}
+          avatarBase64={avatarBase64}
+          setAvatarBase64={setAvatarBase64}
+          avatarColor={avatarColor}
+          setAvatarColor={setAvatarColor}
+          captchaData={captchaData}
+          captchaAnswer={captchaAnswer}
+          setCaptchaAnswer={setCaptchaAnswer}
+          isCaptchaLoading={isCaptchaLoading}
+          fetchCaptcha={fetchCaptcha}
+          error={error}
+          setError={setError}
+          isLoading={isLoading}
+          validateInput={validateInput}
+          validateName={validateName}
+          onCheckLoginAvailability={handleCheckLoginAvailability}
+          onLoginSubmit={handleLoginSubmit}
+          onRegisterSubmit={handleRegisterSubmit}
+          onAvatarFileChange={e => onFileChange(e, 'setup')}
+          renderCropper={renderCropper}
+          loginInputRef={loginInputRef}
+          passwordInputRef={passwordInputRef}
+        />
       )}
 
       {appLoading && (
@@ -3129,7 +3316,7 @@ export default function App() {
                                   handleChannelClick(ch.id);
                                 }
                               }}
-                              className={`w-full px-2 py-3 rounded-xl flex items-center justify-between group transition-colors duration-200 cursor-pointer select-none active:scale-[0.99] ${store.currentChannelId === ch.id ? 'bg-[#333]/75' : 'hover:bg-surfaceHover/80'}`}
+                              className={`w-full px-2 py-3 rounded-xl flex items-center justify-between group transition-[transform,background-color,color] duration-200 cursor-pointer select-none [&:active:not(:has(button:active))]:scale-[0.99] ${store.currentChannelId === ch.id ? 'bg-[#333]/75' : 'hover:bg-surfaceHover/80'}`}
                             >
                               <div className="flex flex-1 items-center gap-3 overflow-hidden text-left min-w-0 pr-2">
                                 <div className={`w-1.5 h-1.5 rounded-full shrink-0 ml-2 transition-all duration-300 ${store.currentChannelId === ch.id ? 'bg-primary/90' : 'bg-textMuted'}`} />
@@ -3144,12 +3331,14 @@ export default function App() {
                                       e.stopPropagation();
                                       openInviteToChannel(ch);
                                     }}
-                                    className="w-6 h-6 text-textMuted hover:text-white p-1 rounded hover:bg-black/20 active:scale-90 transition-transform disabled:cursor-wait flex items-center justify-center"
+                                    className="group/btn w-6 h-6 rounded text-textMuted hover:text-white disabled:cursor-wait flex items-center justify-center"
                                     title={t('common.invite', 'пригласить')}
                                   >
-                                    {inviteLoadingChannelId === ch.id
+                                    <span className="w-full h-full rounded flex items-center justify-center group-hover/btn:bg-black/20 group-active/btn:scale-90 transition-[transform,background-color] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] pointer-events-none">
+                                      {inviteLoadingChannelId === ch.id
                                       ? <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
                                       : <UserPlus weight="bold" size={16} />}
+                                    </span>
                                   </button>
                                 )}
                                 <button
@@ -3158,10 +3347,12 @@ export default function App() {
                                     e.stopPropagation();
                                     openChannelMembers(ch);
                                   }}
-                                  className="text-textMuted hover:text-white p-1 rounded hover:bg-black/20 active:scale-90 transition-transform"
+                                  className="group/btn w-6 h-6 rounded text-textMuted hover:text-white flex items-center justify-center"
                                   title={t('common.channelMembers', 'участники канала')}
                                 >
-                                  <Users weight="bold" size={16} />
+                                  <span className="w-full h-full rounded flex items-center justify-center group-hover/btn:bg-black/20 group-active/btn:scale-90 transition-[transform,background-color] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] pointer-events-none">
+                                    <Users weight="bold" size={16} />
+                                  </span>
                                 </button>
                               </div>
                             </div>
@@ -3615,7 +3806,7 @@ export default function App() {
                     <>
                       <p className="text-xs text-white/20 mb-3 font-semibold tracking-wider">{t('joke.title', 'шутейка:')}</p>
                       <p className="text-lg text-white/50 font-medium leading-relaxed whitespace-pre-line">
-                        {joke === '__NO_JOKE__' ? t('joke.fallback', 'сегодня сервер шутит молча.') : translateJoke(joke, i18n.language)}
+                        {joke === '__NO_JOKE__' ? t('joke.fallback', 'сегодня сервер шутит молча.') : joke}
                       </p>
                     </>
                   ) : (
@@ -4041,17 +4232,7 @@ export default function App() {
               </div>
             )}
 
-            <div className="absolute bottom-4 left-4 z-50" onMouseEnter={() => setShowPingTooltip(true)} onMouseLeave={() => setShowPingTooltip(false)}>
-              <div className="w-10 h-10 rounded-full bg-surface/70 flex items-center justify-center cursor-pointer hover:bg-surfaceHover/80 transition-colors" style={{ color: getPingColor() }}>
-                {ping < 0 ? <WifiOff weight="bold" size={18} /> : <Wifi weight="bold" size={18} />}
-              </div>
-              {showPingTooltip && (
-                <div className="absolute bottom-12 left-0 bg-surface/70 border border-[#303035]/70 rounded-xl px-4 py-2 whitespace-nowrap">
-                  <div className="text-xs text-textMuted mb-1 font-bold tracking-wider">{t('main.voice.ping')}</div>
-                  <div className="font-bold" style={{ color: getPingColor() }}>{ping < 0 ? t('main.voice.offline') : t('main.voice.pingValue', { ping, defaultValue: `${ping} мс` })}</div>
-                </div>
-              )}
-            </div>
+            <PingIndicator />
           </div>
 
         </div>
@@ -4127,7 +4308,8 @@ export default function App() {
       )}
 
       {renderModal('settings',
-        <div className="relative transition-[margin] duration-[420ms] ease-[cubic-bezier(0.16,1,0.3,1)]" style={{ marginBottom: micTestPanelReserve }}>
+        <>
+          <div className="relative transition-[margin] duration-[420ms] ease-[cubic-bezier(0.16,1,0.3,1)]" style={{ marginBottom: micTestPanelReserve }}>
           <MicTestPanel isEnabled={noiseSuppression} isActive={settingsTab === 'audio'} onHeightChange={setMicTestPanelHeight} />
           <div
             className="relative z-10 glass-modal w-[500px] flex flex-col overflow-hidden transition-[max-height] duration-[420ms] ease-[cubic-bezier(0.16,1,0.3,1)]"
@@ -4173,7 +4355,9 @@ export default function App() {
                       <span className="font-semibold text-white text-[15px]">{t('settings.general.autoLaunch')}</span>
                       <p className="text-xs text-textMuted mt-1">{t('settings.general.autoLaunchDesc')}</p>
                     </div>
-                    <Md3Switch checked={autoLaunch} onChange={handleAutoLaunchToggle} />
+                    <span className={desktopSettingsLoaded ? 'inline-flex shrink-0' : 'inline-flex shrink-0 opacity-0 pointer-events-none'}>
+                      <Md3Switch key={desktopSettingsLoaded ? 'ready' : 'loading'} checked={autoLaunch} onChange={handleAutoLaunchToggle} />
+                    </span>
                   </div>
 
                   <div className="flex items-center justify-between glass-row p-4 rounded-xl mt-3">
@@ -4181,10 +4365,12 @@ export default function App() {
                       <span className="font-semibold text-white text-[15px]">{t('settings.general.minimizeToTray')}</span>
                       <p className="text-xs text-textMuted mt-1">{t('settings.general.minimizeToTrayDesc')}</p>
                     </div>
-                    <Md3Switch checked={minimizeToTray} onChange={(v) => {
-                      setMinimizeToTray(v);
-                      window.windowControls.setMinimizeToTray(v).catch(() => { });
-                    }} />
+                    <span className={desktopSettingsLoaded ? 'inline-flex shrink-0' : 'inline-flex shrink-0 opacity-0 pointer-events-none'}>
+                      <Md3Switch key={desktopSettingsLoaded ? 'ready' : 'loading'} checked={minimizeToTray} onChange={(v) => {
+                        setMinimizeToTray(v);
+                        window.windowControls.setMinimizeToTray(v).catch(() => { });
+                      }} />
+                    </span>
                   </div>
 
                   <div className="flex items-center justify-between glass-row p-4 rounded-xl mt-3">
@@ -4203,6 +4389,7 @@ export default function App() {
                       <span>{manualUpdateChecking ? t('settings.general.checkingUpdates', 'проверка...') : t('settings.general.checkUpdates', 'проверить')}</span>
                     </button>
                   </div>
+
                 </div>
               </div>
             )}
@@ -4361,38 +4548,42 @@ export default function App() {
               </div>
             )}
             {settingsTab === 'account' && (
-              <div className="space-y-6">
-                <div>
-                  <button
-                    onClick={() => store.setModal('privacy', true)}
-                    className="group w-full bg-primary/20 hover:bg-primary/30 text-white border border-primary/30 py-3 rounded-xl font-bold flex items-center justify-center gap-2 transition-all duration-200 active:scale-98"
-                  >
-                    <Key weight="bold" size={18} />
-                    {t('settings.privacy.changePasswordTitle', 'сменить пароль')}
-                  </button>
-                </div>
-                <button
-                  onClick={() => {
-                    setDeleteConfirmText('');
-                    setDeleteAccountError('');
-                    setShowDeleteAccountModal(true);
-                  }}
-                  className="group w-full bg-danger/15 hover:bg-danger/25 text-danger border border-danger/20 py-3 rounded-xl font-bold flex items-center justify-center gap-2 transition-all duration-200 active:scale-98"
-                >
-                  <Trash weight="bold" size={18} />
-                  {t('settings.privacy.deleteAccount', 'удалить аккаунт')}
-                </button>
-                <button onClick={handleLogout} className="group w-full bg-danger hover:bg-red-600 text-white py-3 rounded-xl font-bold flex items-center justify-center gap-2 transition-colors">
-                  <div className="transition-transform duration-200 group-hover:-translate-x-1">
-                    <LogOut weight="bold" size={18} />
-                  </div>
-                  {t('settings.privacy.logout')}
-                </button>
-              </div>
+              <AccountSettingsTab
+                user={store.currentUser}
+                serverConnected={serverConnected}
+                onEditProfile={() => {
+                  if (!store.currentUser) return;
+                  closeAndResetModals();
+                  store.setSelectedProfileUser(store.currentUser, 'none');
+                  setEditProfileDisplayName(store.currentUser.displayName);
+                  setEditProfileAvatarBase64(null);
+                  setEditProfileAvatarColor(store.currentUser.avatarColor);
+                  setEditProfileAboutMe(store.currentUser.aboutMe || '');
+                  setIsEditingProfile(true);
+                  store.setModal('profile', true);
+                }}
+                onChangePassword={() => store.setModal('privacy', true)}
+                onDeleteAccount={() => {
+                  setDeleteConfirmText('');
+                  setDeleteAccountError('');
+                  setShowDeleteAccountModal(true);
+                }}
+                onLogout={handleLogout}
+              />
             )}
           </div>
           </div>
         </div>
+        <button
+          type="button"
+          onClick={() => { setDiagnosticsStatus(null); setBugReportNote(''); setShowBugReportModal(true); }}
+          title={t('bugReport.tooltip')}
+          aria-label={t('bugReport.tooltip')}
+          className="fixed bottom-2.5 left-2.5 z-20 w-7 h-7 rounded-full flex items-center justify-center bg-panelBg/80 backdrop-blur-md border border-white/[0.07] border-t-white/[0.14] text-textMuted/70 hover:text-white hover:bg-surfaceHover/80 transition-colors active:scale-95"
+        >
+          <Bug weight="bold" size={14} />
+        </button>
+        </>
       )}
 
       {store.pendingChannelSwitch && (
@@ -4484,6 +4675,19 @@ export default function App() {
             {isChannelMembersLoading && store.channelMembers.length === 0 && (
               <div className="flex justify-center py-8">
                 <div className="w-6 h-6 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+              </div>
+            )}
+            {!isChannelMembersLoading && channelMembersError && store.channelMembers.length === 0 && (
+              <div className="flex flex-col items-center justify-center gap-3 py-8 text-center">
+                <p className="text-textMuted text-sm">{t('validation.connectionError')}</p>
+                {store.selectedChannelForMembers && (
+                  <button
+                    onClick={() => openChannelMembers(store.selectedChannelForMembers!)}
+                    className="px-4 py-2 rounded-xl bg-surface/70 hover:bg-surfaceHover/80 text-white text-sm font-bold transition-colors active:scale-[0.98]"
+                  >
+                    {t('common.retry', 'повторить')}
+                  </button>
+                )}
               </div>
             )}
             {store.channelMembers.map(m => (
@@ -4627,8 +4831,8 @@ export default function App() {
                 <h2 className="text-xl font-bold mb-2 text-white truncate px-2">{invite.channelName}</h2>
                 <p className="text-textMuted mb-8 font-medium">{t('toasts.incomingChannelInvite', 'вас зовут в канал')}</p>
                 <div className="flex gap-4">
-                  <button onClick={() => { store.setModal('incomingChannelInvite', false); store.setIncomingChannelInvite(null); signalRService.stopRingtone(); signalRService.declineChannelInvite(invite.channelId); }} className="flex-1 bg-danger text-white py-3 rounded-xl font-bold hover:bg-red-600 active:scale-95 transition-all flex items-center justify-center gap-2"><PhoneOff weight="bold" size={18} /> {t('common.dismiss', 'сбросить')}</button>
-                  <button onClick={() => { handleAcceptChannelInvite(invite.channelId); store.setModal('incomingChannelInvite', false); store.setIncomingChannelInvite(null); signalRService.stopRingtone(); store.setChannelInvites(store.channelInvites.filter(i => i.channelId !== invite.channelId)); }} className="flex-1 bg-success text-white py-3 rounded-xl font-bold hover:bg-green-600 transition-colors flex items-center justify-center gap-2"><Phone weight="bold" size={18} /> {t('main.notifications.join', 'войти')}</button>
+                  <button onClick={() => handleDeclineChannelCall(invite.channelId)} className="flex-1 bg-danger text-white py-3 rounded-xl font-bold hover:bg-red-600 active:scale-95 transition-all flex items-center justify-center gap-2"><PhoneOff weight="bold" size={18} /> {t('common.dismiss', 'сбросить')}</button>
+                  <button onClick={() => { store.setModal('incomingChannelInvite', false); store.setIncomingChannelInvite(null); signalRService.stopRingtone(); void handleAcceptChannelCall(invite.channelId); }} className="flex-1 bg-success text-white py-3 rounded-xl font-bold hover:bg-green-600 transition-colors flex items-center justify-center gap-2"><Phone weight="bold" size={18} /> {t('main.notifications.join', 'войти')}</button>
                 </div>
               </>
             );
@@ -4771,6 +4975,78 @@ export default function App() {
         </div>
       )}
 
+      {showProfileKey && store.modals.profile && store.selectedProfileUser && (
+        <div className="fixed inset-0 z-[100001] bg-black/70 backdrop-blur-md flex items-center justify-center p-3 pt-[3.75rem]" onClick={() => setShowProfileKey(false)}>
+          <div className="glass-modal w-[400px] p-6" onClick={event => event.stopPropagation()}>
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-xl font-bold text-white">{t('chat.keyTitle')}</h2>
+              <button type="button" onClick={() => setShowProfileKey(false)} className="p-1.5 rounded-lg text-textMuted hover:text-white hover:bg-surface/70 transition-colors" title={t('common.close')} aria-label={t('common.close')}>
+                <X weight="bold" size={24} />
+              </button>
+            </div>
+            {!profileKeyOwn && profileKeyState?.changed && profileKeyState.previousFingerprint && profileKeyState.pendingFingerprint && (
+              <div className="mb-4 rounded-[14px] border border-danger/40 bg-danger/10 p-3">
+                <p className="text-xs text-white mb-3">{t('chat.keyChangedBanner')}</p>
+                <div className="flex items-center justify-center gap-4">
+                  <div className="flex flex-col items-center gap-1">
+                    <span className="text-xs text-textMuted">{t('chat.keyWas')}</span>
+                    <KeyFigures fingerprintHex={profileKeyState.previousFingerprint} size={40} />
+                    <span className="font-mono text-[11px] text-textMuted">{shortKeyCode(profileKeyState.previousFingerprint)}</span>
+                  </div>
+                  <span className="text-textMuted">→</span>
+                  <div className="flex flex-col items-center gap-1">
+                    <span className="text-xs text-textMuted">{t('chat.keyNow')}</span>
+                    <KeyFigures fingerprintHex={profileKeyState.pendingFingerprint} size={40} />
+                    <span className="font-mono text-[11px] text-white">{shortKeyCode(profileKeyState.pendingFingerprint)}</span>
+                  </div>
+                </div>
+              </div>
+            )}
+            {!( !profileKeyOwn && profileKeyState?.changed) && (profileKeyFingerprint ? (
+              <div className="flex flex-col items-center gap-3 rounded-[14px] border border-white/[0.07] border-t-white/[0.14] bg-surface/50 p-4">
+                <span className="text-xs text-textMuted">{profileKeyOwn ? t('chat.keyOwn') : profileKeyState?.changed ? t('chat.keyNow') : t('chat.keyFriend')}</span>
+                <KeyFigures fingerprintHex={profileKeyFingerprint} />
+                <button type="button" onClick={() => setShowProfileKeyDetails(open => !open)} className="text-xs font-bold text-primaryText hover:opacity-90 transition-opacity">
+                  {t('chat.keyDetails')}
+                </button>
+                {showProfileKeyDetails && (
+                  <div className="w-full space-y-3">
+                    <div className="flex items-center justify-between gap-3 rounded-xl bg-black/20 px-3 py-2">
+                      <span className="text-xs text-textMuted">{t('chat.keyCode')}</span>
+                      <span className="font-mono text-sm text-white">{shortKeyCode(profileKeyFingerprint)}</span>
+                    </div>
+                    <div className="rounded-xl bg-black/20 px-3 py-2">
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <span className="text-xs text-textMuted">{t('chat.keyFingerprint')}</span>
+                        <button type="button" onClick={() => { void copyText(profileKeyFingerprint); }} className="inline-flex items-center gap-1 text-xs font-bold text-primaryText hover:opacity-90 transition-opacity">
+                          <Copy weight="bold" size={13} />{t('chat.keyCopy')}
+                        </button>
+                      </div>
+                      <div className="font-mono text-[11px] leading-4 text-white break-all select-text">{profileKeyFingerprint}</div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="rounded-[14px] border border-white/[0.07] bg-surface/50 p-4 text-sm text-textMuted">{t('chat.keyUnavailable')}</p>
+            ))}
+            {!profileKeyOwn && profileKeyState?.changed && (
+              <button
+                type="button"
+                onClick={() => {
+                  const peerId = store.selectedProfileUser?.id;
+                  if (!peerId) return;
+                  void chatPeer.repinKey(peerId).then(() => setShowProfileKey(false)).catch(reportChatError);
+                }}
+                className="mt-4 w-full py-3 rounded-xl font-bold bg-primary/90 text-white hover:opacity-90 active:scale-[0.98] transition-all"
+              >
+                {t('chat.keyRePin')}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {store.modals.profile && store.selectedProfileUser && (
         <div className="fixed inset-0 z-[100000] bg-black/70 backdrop-blur-md flex items-center justify-center p-3 pt-[3.75rem]">
           <div className="glass-modal w-[400px] overflow-hidden relative">
@@ -4792,6 +5068,16 @@ export default function App() {
                   title={t('profile.editTitle', 'редактировать профиль')}
                 >
                   <Edit2 weight="bold" size={20} />
+                </button>
+              )}
+              {!isEditingProfile && (
+                <button
+                  onClick={() => setShowProfileKey(true)}
+                  className={`absolute top-4 ${profileKeyOwn ? 'right-24' : 'right-14'} text-white/70 hover:text-white bg-black/20 hover:bg-black/40 p-2 rounded-full backdrop-blur-md transition-colors duration-200`}
+                  title={t('chat.keyButton')}
+                  aria-label={t('chat.keyButton')}
+                >
+                  <Key weight="bold" size={20} />
                 </button>
               )}
             </div>
@@ -4902,21 +5188,24 @@ export default function App() {
 
               {!isEditingProfile && store.profileSource === 'channelMembers' && (
                 <div className="flex flex-col gap-2 mb-4">
-                  {store.currentChannelId === store.selectedChannelForMembers?.id && (
+                  {store.selectedProfileUser?.id !== store.currentUser?.id && !store.voiceUsers.some(u => u.id === store.selectedProfileUser?.id) && store.currentChannelId === store.selectedChannelForMembers?.id && (
                     <button
-                      onClick={() => {
-                        if (store.selectedProfileUser) {
+                      onClick={async () => {
+                        if (store.selectedProfileUser && store.selectedProfileUser.id !== store.currentUser?.id) {
                           if (sentInvites.has(store.selectedProfileUser.id)) return;
                           if (!store.selectedProfileUser.isOnline) {
                             setOfflineToast(t('profile.userOffline', 'пользователь не в сети'));
                             setTimeout(() => setOfflineToast(null), 3000);
                           } else if (store.selectedChannelForMembers) {
-                            signalRService.callToChannel(
-                              store.selectedProfileUser.id,
-                              store.selectedChannelForMembers.id,
-                              store.selectedChannelForMembers.name
+                            const targetId = store.selectedProfileUser.id;
+                            const channel = store.selectedChannelForMembers;
+                            addSentInvite(targetId);
+                            const sent = await signalRService.callToChannel(
+                              targetId,
+                              channel.id,
+                              channel.name
                             );
-                            addSentInvite(store.selectedProfileUser!.id);
+                            if (!sent) removeSentInvite(targetId);
                           }
                         }
                       }}
@@ -4929,10 +5218,10 @@ export default function App() {
                       <Phone weight="bold" size={18} /> {store.selectedProfileUser && sentInvites.has(store.selectedProfileUser.id) ? t('profile.inviting', 'зовём...') : t('profile.inviteToChannel', 'позвать в канал')}
                     </button>
                   )}
-                  {store.selectedChannelForMembers?.ownerId === store.currentUser?.id && (
+                  {store.selectedProfileUser?.id !== store.currentUser?.id && store.selectedChannelForMembers?.ownerId === store.currentUser?.id && (
                     <button
                       onClick={() => {
-                        if (store.selectedProfileUser) {
+                        if (store.selectedProfileUser && store.selectedProfileUser.id !== store.currentUser?.id) {
                           store.setUserToKick(store.selectedProfileUser);
                           store.setModal('kickConfirm', true);
                         }
@@ -5024,6 +5313,7 @@ export default function App() {
                       <button
                         onClick={async () => {
                           if (store.selectedProfileUser && store.selectedProfileUser.isOnline) {
+                            setCallView('full');
                             const ok = await signalRService.startCall(store.selectedProfileUser.id);
                             if (!ok) {
                               setOfflineToast(t('profile.userOffline', 'пользователь не в сети'));
@@ -5141,7 +5431,25 @@ export default function App() {
           <div className="px-6 overflow-y-auto flex-1 space-y-3 pb-6">
             {(() => {
               const data = store.achievementsData;
-              if (!data) return <p className="text-textMuted text-center py-8">{t('common.loading', 'загрузка...')}</p>;
+              if (!data) {
+                if (store.achievementsError) {
+                  return (
+                    <div className="flex flex-col items-center justify-center gap-3 py-8 text-center">
+                      <p className="text-textMuted text-sm">{t('validation.connectionError')}</p>
+                      <button
+                        onClick={() => {
+                          if (store.achievementsViewUserId) void openUserAchievements(store.achievementsViewUserId);
+                          else void openMyAchievements();
+                        }}
+                        className="px-4 py-2 rounded-xl bg-surface/70 hover:bg-surfaceHover/80 text-white text-sm font-bold transition-colors active:scale-[0.98]"
+                      >
+                        {t('common.retry', 'повторить')}
+                      </button>
+                    </div>
+                  );
+                }
+                return <p className="text-textMuted text-center py-8">{t('common.loading', 'загрузка...')}</p>;
+              }
               const isOwnProfile = !store.achievementsViewUserId;
               const stats = data.stats || {};
               const unlocked = data.unlockedIds || [];
@@ -5179,7 +5487,7 @@ export default function App() {
                   return (categoryOrder[a.category] ?? 99) - (categoryOrder[b.category] ?? 99);
                 });
 
-              const totalHidden = data.totalHiddenCount ?? 10;
+              const totalHidden = data.totalHiddenCount ?? 15;
               const lockedHiddenCount = isOwnProfile ? Math.max(0, totalHidden - unlockedHiddenItems.length) : 0;
 
               if (filtered.length === 0 && lockedHiddenCount === 0) return <p className="text-textMuted text-center py-8 font-medium">{t('achievements.empty', 'нет достижений')}</p>;
@@ -5234,7 +5542,7 @@ export default function App() {
             })()}
           </div>
           <div className="p-4 pt-0 text-center">
-            <span className="text-xs text-textMuted">{t('achievements.summary', { unlocked: store.achievementsData?.unlockedIds?.length ?? 0, total: ACHIEVEMENTS.length + (store.achievementsData?.totalHiddenCount ?? 10), defaultValue: '{{unlocked}} / {{total}} получено' })}</span>
+            <span className="text-xs text-textMuted">{t('achievements.summary', { unlocked: store.achievementsData?.unlockedIds?.length ?? 0, total: ACHIEVEMENTS.length + (store.achievementsData?.totalHiddenCount ?? 15), defaultValue: '{{unlocked}} / {{total}} получено' })}</span>
           </div>
         </div>
       )}
@@ -5316,15 +5624,18 @@ export default function App() {
             </>
           ) : ctxMenuData.type === 'channelMember' ? (
             <>
-              {ctxMenuData.item.id !== store.currentUser?.id && store.currentChannelId === store.selectedChannelForMembers?.id && (
-                <button data-ctx-row onClick={() => {
+              {ctxMenuData.item.id !== store.currentUser?.id && !store.voiceUsers.some(u => u.id === ctxMenuData.item.id) && store.currentChannelId === store.selectedChannelForMembers?.id && (
+                <button data-ctx-row onClick={async () => {
                   if (sentInvites.has(ctxMenuData.item.id)) return;
+                  const targetId = ctxMenuData.item.id;
                   if (!ctxMenuData.item.isOnline) {
                     setOfflineToast(t('profile.userOffline', 'пользователь не в сети'));
                     setTimeout(() => setOfflineToast(null), 3000);
                   } else if (store.selectedChannelForMembers) {
-                    signalRService.callToChannel(ctxMenuData.item.id, store.selectedChannelForMembers.id, store.selectedChannelForMembers.name);
-                    addSentInvite(ctxMenuData.item.id);
+                    const channel = store.selectedChannelForMembers;
+                    addSentInvite(targetId);
+                    const sent = await signalRService.callToChannel(targetId, channel.id, channel.name);
+                    if (!sent) removeSentInvite(targetId);
                   }
                   setContextMenu(null);
                 }}
@@ -5373,6 +5684,50 @@ export default function App() {
       )}
 
       <RemoteControlPill />
+
+      <ModalOverlay open={showBugReportModal}>
+        <div className="glass-modal w-[420px] p-6">
+          <div className="flex items-center justify-between mb-4">
+            <h2 className="text-xl font-bold text-white">{t('bugReport.title')}</h2>
+            <button
+              type="button"
+              onClick={() => setShowBugReportModal(false)}
+              className="p-1.5 rounded-lg text-textMuted hover:text-white hover:bg-surface/70 transition-colors"
+            >
+              <X weight="bold" size={24} />
+            </button>
+          </div>
+          <p className="text-sm text-textMuted mb-4">{t('bugReport.description')}</p>
+          <textarea
+            value={bugReportNote}
+            onChange={(e) => setBugReportNote(e.target.value)}
+            maxLength={500}
+            rows={3}
+            placeholder={t('bugReport.notePlaceholder')}
+            className="w-full glass-field rounded-xl p-3 text-sm text-white placeholder:text-textMuted/60 outline-none focus:ring-2 focus:ring-primary resize-none mb-4"
+          />
+          {diagnosticsStatus && (
+            <p className="text-xs text-primaryText mb-4">{diagnosticsStatus}</p>
+          )}
+          <div className="flex gap-3">
+            <button
+              type="button"
+              onClick={() => { void handleSaveBugReportLogs(); }}
+              className="flex-1 py-3 rounded-xl font-bold text-sm bg-surface/70 text-white hover:bg-surfaceHover/80 transition-colors active:scale-[0.98]"
+            >
+              {t('bugReport.saveLogs')}
+            </button>
+            <button
+              type="button"
+              disabled={isSendingBugReport}
+              onClick={() => { void handleSendBugReportLogs(); }}
+              className="flex-1 py-3 rounded-xl font-bold text-sm bg-primary/90 text-white hover:opacity-90 disabled:opacity-50 transition-opacity active:scale-[0.98]"
+            >
+              {isSendingBugReport ? t('bugReport.sending') : t('bugReport.sendLogs')}
+            </button>
+          </div>
+        </div>
+      </ModalOverlay>
 
       {showStreamPicker && (
         <div className="fixed inset-0 z-[100000] bg-black/70 backdrop-blur-md flex items-center justify-center p-3 pt-[3.75rem]">

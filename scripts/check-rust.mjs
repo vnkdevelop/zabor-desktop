@@ -8,8 +8,7 @@ const cargo = existsSync(installedCargo) ? installedCargo : 'cargo';
 const steps = [
   ['fmt', '--all', '--', '--check'],
   ['clippy', '--workspace', '--all-targets', '--locked', '--', '-D', 'warnings'],
-  ['test', '--workspace', '--locked'],
-  ['build', '--release', '--locked', '-p', 'zabor-dsp', '--example', 'parity_runner']
+  ['test', '--workspace', '--locked']
 ];
 for (const args of steps) {
   const result = spawnSync(cargo, args, { cwd: 'rust', stdio: 'inherit', windowsHide: true });
@@ -18,5 +17,3 @@ for (const args of steps) {
     process.exit(result.status || 1);
   }
 }
-const result = spawnSync(process.execPath, ['--disable-warning=MODULE_TYPELESS_PACKAGE_JSON', '--test', 'tests/migration-dsp-parity.test.mjs'], { stdio: 'inherit', windowsHide: true });
-process.exitCode = result.status || (result.error ? 1 : 0);

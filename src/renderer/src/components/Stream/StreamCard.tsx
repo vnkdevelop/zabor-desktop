@@ -120,6 +120,7 @@ export const StreamCard = ({
   const virtualPos = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 })
   const lastMoveTime = useRef(0)
   const moveThrottleTimer = useRef<NodeJS.Timeout | null>(null)
+  const cursorToggleHeldRef = useRef(false)
   const [isCursorClipped, setIsCursorClipped] = useState(false)
 
   const clipCursorToVideo = useCallback(() => {
@@ -254,10 +255,12 @@ export const StreamCard = ({
       }
 
       if (isRemoteControlling) {
-        if (e.key === 'Escape' || e.code === 'Escape') {
+        if ((e.key === 'Escape' || e.code === 'Escape') && e.ctrlKey) {
           e.preventDefault()
           e.stopPropagation()
           e.stopImmediatePropagation?.()
+          cursorToggleHeldRef.current = true
+          if (e.repeat) return
           const nextClipped = !isCursorClipped
           setIsCursorClipped(nextClipped)
           setRemoteControlState({ isCursorHidden: false })
@@ -305,7 +308,8 @@ export const StreamCard = ({
 
     const handleKeyUp = (e: KeyboardEvent) => {
       if (isRemoteControlling) {
-        if (e.key === 'Escape' || e.code === 'Escape') {
+        if ((e.key === 'Escape' || e.code === 'Escape') && cursorToggleHeldRef.current) {
+          cursorToggleHeldRef.current = false
           e.preventDefault()
           e.stopPropagation()
           e.stopImmediatePropagation?.()
@@ -833,7 +837,7 @@ export const StreamCard = ({
           </span>
           <span className="text-white/30">|</span>
           <span className="text-white/60">
-            esc: {isCursorClipped ? t('stream.releaseCursor', 'освободить мышь') : t('stream.captureCursor', 'захватить мышь')}
+            ctrl+esc: {isCursorClipped ? t('stream.releaseCursor', 'освободить мышь') : t('stream.captureCursor', 'захватить мышь')}
           </span>
         </div>
       )}

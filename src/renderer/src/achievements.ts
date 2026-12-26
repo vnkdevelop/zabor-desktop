@@ -62,6 +62,36 @@ export const ACHIEVEMENTS: AchievementDef[] = [
     unit: 'min'
   },
   {
+    id: 'marathon',
+    title: 'диванный марафонец',
+    description: 'провести 6 часов в канале за один заход',
+    icon: '🛋️',
+    maxValue: 360,
+    statKey: 'longestSessionMinutes',
+    category: 'voice',
+    unit: 'min'
+  },
+  {
+    id: 'malysheva',
+    title: 'малышева',
+    description: 'говорить 15 минут без перерыва',
+    icon: '📢',
+    maxValue: 15,
+    statKey: 'continuousSpeakingMinutes',
+    category: 'voice',
+    unit: 'min'
+  },
+  {
+    id: 'streamer',
+    title: 'киномеханик',
+    description: 'провести 10 часов в трансляции',
+    icon: '🎬',
+    maxValue: 600,
+    statKey: 'totalStreamMinutes',
+    category: 'voice',
+    unit: 'min'
+  },
+  {
     id: 'crowd',
     title: 'массовка',
     description: 'быть в канале c 8 участниками',
@@ -158,6 +188,15 @@ export const ACHIEVEMENTS: AchievementDef[] = [
     category: 'social'
   },
   {
+    id: 'party_host',
+    title: 'тамада',
+    description: 'позвать друзей в каналы 10 раз',
+    icon: '🎟️',
+    maxValue: 10,
+    statKey: 'acceptedInvites',
+    category: 'social'
+  },
+  {
     id: 'popular',
     title: 'глава захолустья',
     description: 'твой профиль просмотрели 100 раз',
@@ -247,7 +286,7 @@ export const getAchievementDef = (id: string): AchievementDef | undefined => {
 
   const hidden = hiddenAchievementsCache.get(id);
   if (hidden) {
-    const isEn = i18n.language === 'en';
+    const isEn = i18n.language?.toLowerCase().startsWith('en');
     return {
       id: hidden.id,
       title: isEn ? hidden.titleEn : hidden.titleRu,
@@ -272,23 +311,19 @@ export const formatProgress = (value: number, max: number, unit?: string): strin
   const safeValue = Math.min(value ?? 0, max);
 
   if (unit === 'min') {
-    const valH = Math.floor(safeValue / 60);
-    const maxH = Math.floor(max / 60);
-    return `${valH} / ${maxH}${i18n.t('achievements.hoursUnit', ' ч')}`;
+    if (max >= 60 && max % 60 === 0) {
+      const valH = Math.floor(safeValue / 60);
+      const maxH = Math.floor(max / 60);
+      return `${valH} / ${maxH}${i18n.t('achievements.hoursUnit', ' ч')}`;
+    }
+    return `${Math.floor(safeValue)} / ${Math.floor(max)}${i18n.t('achievements.minutesUnit', ' мин')}`;
   }
 
   return `${safeValue} / ${max}`;
 };
 
-export const getProgressPercent = (value: number, max: number, unit?: string): number => {
+export const getProgressPercent = (value: number, max: number, _unit?: string): number => {
   const safeValue = Math.min(value ?? 0, max);
-
-  if (unit === 'min') {
-    const valH = Math.floor(safeValue / 60);
-    const maxH = Math.floor(max / 60);
-    if (maxH === 0) return 0;
-    return Math.min(valH / maxH, 1);
-  }
 
   if (max === 0) return 0;
   return Math.min(safeValue / max, 1);

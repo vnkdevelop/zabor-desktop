@@ -1,0 +1,79 @@
+[package]
+name = "zabor-native"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.92"
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "zabor-native"
+path = "src/main.rs"
+required-features = ["native-media", "native-ui"]
+
+[dependencies]
+slint = { version = "=1.18.1", optional = true, default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "accessibility", "compat-1-18", "unstable-winit-030"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = "1"
+png = "0.18"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "fs", "signal"] }
+tokio-util = "0.7"
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+futures-util = { version = "0.3", features = ["sink"] }
+url = "2"
+zeroize = { version = "1", features = ["serde"] }
+thiserror = "2"
+base64 = "0.22"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.3"
+p256 = { version = "0.13", features = ["ecdh", "jwk"] }
+aes-gcm = "0.10"
+rusqlite = { version = "0.37", features = ["bundled"] }
+fs2 = "0.4"
+tempfile = "3"
+libwebrtc = { version = "=0.4.0", optional = true }
+zabor-core = { path = "../zabor-core" }
+zabor-dsp = { path = "../zabor-dsp", features = ["ring", "resampler"] }
+rtrb = "=0.3.6"
+rubato = "=0.14.1"
+webrtc-sys = { version = "=0.3.53", optional = true }
+zabor-profile-helper = { path = "../zabor-profile-helper" }
+zabor-native-ui = { path = "../zabor-native-ui", optional = true }
+webrtc-vad = "=0.4.0"
+zabor-input = { path = "../zabor-input", optional = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "copy-dylibs", "api-31"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+flate2 = { version = "=1.1.10", features = ["rust_backend"] }
+windows-dpapi = "0.2"
+zabor-desktop-platform = { path = "../zabor-desktop-platform" }
+wasapi = "=0.26.0"
+zabor-camera = { path = "../zabor-camera", optional = true }
+zabor-stream-audio = { path = "../zabor-stream-audio", optional = true }
+zip = { version = "=9.4.1", default-features = false, features = ["deflate-flate2"] }
+
+[features]
+hybrid-standard = []
+default = ["native-media", "neural-dsp", "native-ui"]
+native-ui = ["dep:slint", "dep:zabor-native-ui"]
+native-media = ["dep:libwebrtc", "dep:webrtc-sys", "dep:zabor-camera", "dep:zabor-stream-audio", "dep:zabor-input"]
+camera-test-source = ["native-media", "zabor-camera/test-source"]
+profile-import-test-source = []
+stream-audio-test-source = ["native-media", "zabor-stream-audio/test-source"]
+audio-test-source = ["native-media"]
+neural-dsp = ["zabor-dsp/neural", "dep:ort"]
+
+[dev-dependencies]
+slint = { version = "=1.18.1", default-features = false, features = ["std", "renderer-software", "backend-winit", "compat-1-18", "unstable-winit-030"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+zabor-desktop-platform = { path = "../zabor-desktop-platform", features = ["file-dialog-test-source"] }
+
+[lints.rust]
+unsafe_code = "deny"

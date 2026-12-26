@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ZABOR Hybrid Private",
+  "version": "3.7.2-private.1",
+  "identifier": "com.zabor.hybrid-private",
+  "build": {
+    "frontendDist": "../dist/hybrid-private"
+  },
+  "bundle": {
+    "active": false,
+    "createUpdaterArtifacts": false
+  }
+}

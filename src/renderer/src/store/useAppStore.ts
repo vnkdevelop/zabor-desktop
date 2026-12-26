@@ -8,6 +8,7 @@ export interface User {
   username: string;
   displayName: string;
   avatarBase64: string | null;
+  avatarHash?: string;
   avatarColor: string;
   aboutMe?: string;
   isOnline: boolean;
@@ -121,9 +122,11 @@ interface AppState {
 
   achievementToast: string | null;
   achievementsData: { stats: Record<string, number>; unlockedIds: string[]; totalHiddenCount?: number; unlockedHiddenDefs?: any[] } | null;
+  achievementsError: boolean;
   achievementsViewUserId: string | null;
   setAchievementToast: (id: string | null) => void;
   setAchievementsData: (data: { stats: Record<string, number>; unlockedIds: string[]; totalHiddenCount?: number; unlockedHiddenDefs?: any[] } | null) => void;
+  setAchievementsError: (failed: boolean) => void;
   setAchievementsViewUserId: (id: string | null) => void;
 
   setWebRTCConnectionStatus: (userId: string, isConnected: boolean) => void;
@@ -254,9 +257,11 @@ export const useAppStore = create<AppState>((set) => ({
 
   achievementToast: null,
   achievementsData: null,
+  achievementsError: false,
   achievementsViewUserId: null,
   setAchievementToast: (id) => set({ achievementToast: id }),
-  setAchievementsData: (data) => set({ achievementsData: data }),
+  setAchievementsData: (data) => set((state) => ({ achievementsData: data, achievementsError: data !== null ? false : state.achievementsError })),
+  setAchievementsError: (failed) => set({ achievementsError: failed }),
   setAchievementsViewUserId: (id) => set({ achievementsViewUserId: id }),
 
   systemToast: null,
@@ -328,7 +333,10 @@ export const useAppStore = create<AppState>((set) => ({
     callStatus: 'idle',
     pendingChannelSwitch: null,
     activeStreamId: null,
-    remoteVideoStreams: {}
+    remoteVideoStreams: {},
+    achievementsData: null,
+    achievementsError: false,
+    achievementsViewUserId: null
   }),
   setChannels: (channels) => {
     const seen = new Set<string>();
@@ -550,7 +558,8 @@ export const useAppStore = create<AppState>((set) => ({
   setUpdateError: (err) => set({ updateError: err }),
 
   setModal: (name, isOpen) => set((state) => ({
-    modals: { ...state.modals, [name]: isOpen }
+    modals: { ...state.modals, [name]: isOpen },
+    ...(name === 'achievements' && !isOpen ? { achievementsError: false } : {})
   })),
 
   closeAllModals: () => set({
@@ -575,7 +584,8 @@ export const useAppStore = create<AppState>((set) => ({
       incomingChannelInvite: false,
       update: false,
     },
-    pendingChannelSwitch: null
+    pendingChannelSwitch: null,
+    achievementsError: false
   }),
 
   closeProfileOnly: () => set((state) => ({

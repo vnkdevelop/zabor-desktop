@@ -7,7 +7,7 @@ export interface ChatFileAttachment {
   storedName: string | null;
   savedPath: string | null;
   sourceAvailable: boolean;
-  transferState: 'available' | 'missing' | 'transferring' | 'failed' | 'deleted';
+  transferState: 'available' | 'missing' | 'transferring' | 'failed' | 'deleted' | 'sender-offline';
   progress: number;
 }
 
@@ -50,6 +50,8 @@ export interface ChatControlPacket {
   publicKey?: JsonWebKey;
   payload?: string;
   reply?: boolean;
+  receiveCredit?: 1;
+  reason?: string;
 }
 
 export interface ChatChunkHeader {
@@ -60,4 +62,6 @@ export interface ChatChunkHeader {
   messageId: string;
   transferId: string;
   offset?: number;
+  receiveCredit?: 1;
+  creditId?: string;
 }

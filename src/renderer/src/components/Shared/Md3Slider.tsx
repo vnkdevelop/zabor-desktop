@@ -26,6 +26,10 @@ export function Md3Slider({
   showMuteButton?: boolean;
 }) {
   const [localValue, setLocalValue] = useState(value);
+  const localValueRef = useRef(value);
+  const dirtyRef = useRef(false);
+  const onChangeEndRef = useRef(onChangeEnd);
+  onChangeEndRef.current = onChangeEnd;
   const lastPropsValue = useRef(value);
   const lastNonZeroValue = useRef(value > 0 ? value : 100);
   const trackRootRef = useRef<HTMLDivElement>(null);
@@ -41,6 +45,8 @@ export function Md3Slider({
   useEffect(() => {
     if (value !== lastPropsValue.current) {
       setLocalValue(value);
+      localValueRef.current = value;
+      dirtyRef.current = false;
       lastPropsValue.current = value;
       if (value > 0) {
         lastNonZeroValue.current = value;
@@ -100,8 +106,15 @@ export function Md3Slider({
     if (haloRef.current) animate(haloRef.current, { scale: 2.4, opacity: 0.16, duration: DUR.micro, ease: EASE_OUT });
   };
 
+  const commitChangeEnd = () => {
+    if (!dirtyRef.current) return;
+    dirtyRef.current = false;
+    onChangeEndRef.current?.(localValueRef.current);
+  };
+
   const release = () => {
     interactingRef.current = false;
+    commitChangeEnd();
     if (prefersReducedMotion()) {
       if (thumbRef.current) utils.set(thumbRef.current, { scale: 1 });
       if (haloRef.current) utils.set(haloRef.current, { scale: 1, opacity: 0 });
@@ -130,6 +143,8 @@ export function Md3Slider({
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = Number(e.target.value);
     setLocalValue(val);
+    localValueRef.current = val;
+    dirtyRef.current = true;
     if (val > 0) {
       lastNonZeroValue.current = val;
     }
@@ -140,20 +155,22 @@ export function Md3Slider({
   };
 
   const handleDragEnd = () => {
-    if (onChangeEnd) {
-      onChangeEnd(localValue);
-    }
+    commitChangeEnd();
   };
 
   const handleMuteClick = () => {
     if (localValue > 0) {
       lastNonZeroValue.current = localValue;
       setLocalValue(0);
+      localValueRef.current = 0;
+      dirtyRef.current = false;
       onChange(0);
       if (onChangeEnd) onChangeEnd(0);
     } else {
       const restoreVal = lastNonZeroValue.current;
       setLocalValue(restoreVal);
+      localValueRef.current = restoreVal;
+      dirtyRef.current = false;
       onChange(restoreVal);
       if (onChangeEnd) onChangeEnd(restoreVal);
     }
@@ -219,6 +236,8 @@ export function Md3Slider({
             onChange={handleChange}
             onMouseUp={handleDragEnd}
             onTouchEnd={handleDragEnd}
+            onKeyUp={handleDragEnd}
+            onBlur={handleDragEnd}
             onPointerDown={grab}
             aria-label={label || undefined}
             className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10 m-0"

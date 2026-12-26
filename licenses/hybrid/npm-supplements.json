@@ -1,0 +1,70 @@
+{
+  "supplementVersion": 1,
+  "legalApproval": false,
+  "texts": [
+    {
+      "package": "onnxruntime-common",
+      "version": "1.27.0",
+      "licenseExpression": "MIT",
+      "integrity": "sha512-3KxL5wIVqa8Ex08jxSzncm9CMgw8CjOFyOQ7SxvG9o0cVLlhTNKXyIQuTbtX4tGPJEf73OER2xrjt4HJSBL4ow==",
+      "revision": "8f0278c77bf44b0cc83c098c6c722b92a36ac4b5",
+      "source": "https://raw.githubusercontent.com/raymondxyang/onnxruntime/8f0278c77bf44b0cc83c098c6c722b92a36ac4b5/LICENSE",
+      "gitBlob": "48bc6bb4996ac924359e8e28b9ae88970e5ed3fc",
+      "size": 1073,
+      "file": "texts/microsoft_onnxruntime/8f0278c77bf44b0cc83c098c6c722b92a36ac4b5/LICENSE",
+      "sha256": "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c",
+      "sourceNotice": {
+        "file": "lib/env.ts",
+        "upstreamFile": "js/common/lib/env.ts",
+        "size": 10073,
+        "sha256": "9630c7adbb557a78b3b0d598e0ac93ba228fe9df9ee9df03532fa8a4a0c0a99e",
+        "gitBlob": "d41e0936f7fac6218ffb6ff74287fd09a66cc9d5"
+      }
+    },
+    {
+      "package": "onnxruntime-web",
+      "version": "1.27.0",
+      "licenseExpression": "MIT",
+      "integrity": "sha512-ogDLsqIozHZwifPuN37OproAo0byX6t43/bP8GzeZWBWD6MOGExswFAx3up4NS/vvWBOg2u2PXomDt3rMmdQSg==",
+      "revision": "8f0278c77bf44b0cc83c098c6c722b92a36ac4b5",
+      "source": "https://raw.githubusercontent.com/raymondxyang/onnxruntime/8f0278c77bf44b0cc83c098c6c722b92a36ac4b5/LICENSE",
+      "gitBlob": "48bc6bb4996ac924359e8e28b9ae88970e5ed3fc",
+      "size": 1073,
+      "file": "texts/microsoft_onnxruntime/8f0278c77bf44b0cc83c098c6c722b92a36ac4b5/LICENSE",
+      "sha256": "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c",
+      "sourceNotice": {
+        "file": "lib/index.ts",
+        "upstreamFile": "js/web/lib/index.ts",
+        "size": 1885,
+        "sha256": "899268fa21c915b1c07cc7d66d0d76aa94a6abdeb3db5bad83b6e96ad5540f01",
+        "gitBlob": "59a5151960a1fe035c89d7452ddc0670e613b8f6"
+      },
+      "embeddedRevision": {
+        "file": "dist/ort-wasm-simd-threaded.wasm",
+        "value": "git-commit-id=8f0278c77b"
+      }
+    },
+    {
+      "package": "guid-typescript",
+      "version": "1.0.9",
+      "licenseExpression": "ISC",
+      "integrity": "sha512-Y8T4vYhEfwJOTbouREvG+3XDsjr8E3kIr7uf+JZ0BYloFsttiHU0WfvANVsR7TxNUJa/WpCnw/Ino/p+DeBhBQ==",
+      "repository": "https://github.com/NicolasDeveloper/guid-typescript",
+      "author": "nicolas",
+      "licenseTextOrigin": "spdx-canonical-for-published-package-json-declaration",
+      "upstreamLicenseFilePresent": false,
+      "unmergedPr30Used": false,
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/v3.25.0/text/ISC.txt",
+      "gitBlob": "b9c199c98f9bec183a195a9c0afc0a2e4fcc7654",
+      "size": 823,
+      "file": "texts/spdx/ISC.txt",
+      "sha256": "f2ec607f67bb0dd3053b49835b02110d5cd0f8eb6da3aac4dc0b142a6b299be9",
+      "packageJson": {
+        "file": "texts/guid-typescript/1.0.9/package.json",
+        "size": 950,
+        "sha256": "ed86856ee95fe87eadd8552b6803a85b7fb4f6cce08603bf9c8385972b5badb6",
+        "gitBlob": "8d3df15429a45b21721dbfeb1059795bd607f35f"
+      }
+    }
+  ]
+}

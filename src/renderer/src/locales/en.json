@@ -1,4 +1,22 @@
 {
+  "bugReport": {
+    "tooltip": "report a problem",
+    "title": "bug report",
+    "description": "logs stay on your computer and are never uploaded automatically. clicking \"send logs\" submits recent sanitized entries to the developer without messages, passwords, tokens, keys or window titles.",
+    "notePlaceholder": "briefly describe the issue (optional)",
+    "saveLogs": "save logs",
+    "sendLogs": "send logs",
+    "sending": "sending...",
+    "saved": "logs saved",
+    "sent": "report sent, thank you!",
+    "sentWithNumber": "report #{{number}} sent, thank you!",
+    "rateLimited": "too many reports, please try again later",
+    "disabled": "server reporting is not configured — you can save logs locally",
+    "upstreamFailed": "server could not deliver the report to github — you can save logs locally",
+    "sendFailed": "failed to send logs — you can save them locally",
+    "readyToSend": "log file saved and folder opened — attach it and send it to the developer",
+    "failed": "failed to save logs"
+  },
   "settings": {
     "title": "settings",
     "tabs": {
@@ -15,6 +33,8 @@
       "minimizeToTrayDesc": "when you click the close button, the app will minimize instead of closing",
       "language": "app language",
       "languageDesc": "choose the primary interface language",
+      "languageRussian": "русский",
+      "languageEnglish": "english",
       "updates": "app updates",
       "currentVersion": "current version",
       "checkUpdates": "check for updates",
@@ -72,7 +92,13 @@
       "ultraLowLatency": "ultra-low latency",
       "ultraLowLatencyDesc": "minimum possible voice latency without heavy filters and processing.",
       "ultraLowLatencyActive": "ultra-low latency mode is active",
-      "ultraLowLatencyActiveDesc": "neural networks and delay buffers are disabled for minimal latency"
+      "ultraLowLatencyActiveDesc": "neural networks and delay buffers are disabled for minimal latency",
+      "transportDc": "data channel",
+      "transportRtp": "rtp fallback",
+      "wasapiPeriod": "wasapi period",
+      "rawMode": "raw",
+      "mmcssActive": "mmcss",
+      "cpuFallback": "causal bypass"
     },
     "privacy": {
       "newPassword": "new password",
@@ -100,6 +126,22 @@
       "newPasswordValue": "new password:",
       "showPassword": "show password",
       "hidePassword": "hide password"
+    },
+    "account": {
+      "editProfile": "profile",
+      "copyLogin": "copy login",
+      "loginCopied": "copied!",
+      "security": "security",
+      "passwordLabel": "password",
+      "passwordDesc": "update your sign-in password",
+      "changePasswordBtn": "change",
+      "sessionLabel": "current session",
+      "sessionDesc": "sign out on this device",
+      "logoutBtn": "sign out",
+      "dangerZone": "danger zone",
+      "deleteAccountLabel": "delete account",
+      "deleteAccountDesc": "permanently delete profile, friends, and channels",
+      "deleteAccountBtn": "delete"
     }
   },
   "presence": {
@@ -114,6 +156,8 @@
     "lastSeenDate": "last seen {{date}}"
   },
   "chat": {
+    "storageFailed": "could not open or save the chat",
+    "keyChanged": "the contact's encryption key has changed. messages are not accepted",
     "empty": "no messages yet",
     "connected": "connected",
     "connecting": "connecting...",
@@ -136,6 +180,12 @@
     "openFile": "open file",
     "copy": "copy",
     "clearFile": "clear file",
+    "clearChat": "clear chat",
+    "clearChatTitle": "clear chat?",
+    "clearChatHint": "messages and cached files will be deleted for you and the contact",
+    "clearChatConfirm": "clear",
+    "imagePreview": "image preview",
+    "more": "more",
     "deleteMessage": "delete message",
     "delivery": {
       "pending": "pending",
@@ -157,8 +207,36 @@
     },
     "encryption": "encryption",
     "information": "chat information",
-    "retentionHint": "chats are cleared every 14 days",
-    "encryptionHint": "protected with end-to-end encryption",
+    "retentionHint": "chat clears on the 1st of each month at 00:00 UTC",
+    "retentionNext": "next cleanup: {{time}}",
+    "encryptionHint": "protected by end-to-end encryption",
+    "collapsePreview": "collapse preview",
+    "expandPreview": "expand preview",
+    "keyTitle": "encryption key",
+    "keyOwn": "your key",
+    "keyFriend": "contact key",
+    "keyButton": "show encryption key",
+    "keyDetails": "details",
+    "keyCode": "code",
+    "keyFingerprint": "sha-256",
+    "keyCopy": "copy",
+    "keyWas": "was",
+    "keyNow": "now",
+    "keyRePin": "accept new key",
+    "keyChangedBanner": "the contact encryption key changed. verify the fingerprint and confirm re-pinning",
+    "keyUnavailable": "key is not published yet",
+    "offlineRecipientUnsupported": "recipient does not support offline delivery",
+    "fileUnavailableSenderOffline": "file unavailable — sender went offline",
+    "errors": {
+      "storageLocked": "chat storage is busy in another process",
+      "storageFull": "not enough space for chat",
+      "storageCorrupt": "chat storage is corrupted",
+      "keyChanged": "the contact encryption key changed",
+      "epochMismatch": "chat month is outdated",
+      "protocolIncompatible": "chat protocol version is incompatible",
+      "offlineQueueFull": "offline message queue is full",
+      "offlineRecipientUnsupported": "recipient does not support offline delivery"
+    },
     "routeP2p": "direct p2p connection",
     "routeTurn": "secure turn gateway",
     "routeRelay": "server relay (text)",
@@ -185,7 +263,36 @@
     "refreshCaptcha": "refresh",
     "stepLogin": "login",
     "stepConfirm": "confirm",
-    "stepSetup": "setup"
+    "stepSetup": "setup",
+    "tabLogin": "sign in",
+    "tabRegister": "sign up",
+    "loginSubtitle": "sign in to your account",
+    "registerSubtitle": "create a new account",
+    "setupSubtitle": "set up your profile",
+    "signIn": "sign in",
+    "signingIn": "signing in...",
+    "confirmPassword": "confirm password",
+    "loginPlaceholder": "enter login",
+    "passwordPlaceholder": "enter password",
+    "confirmPasswordPlaceholder": "repeat password",
+    "loginRules": "4 to 25 characters, latin letters and numbers",
+    "passwordRules": "4 to 25 characters, latin letters and numbers",
+    "checkingLogin": "checking login availability...",
+    "loginAvailable": "login is available",
+    "loginTaken": "login is already taken",
+    "loginCheckOffline": "availability will be checked on continue",
+    "switchToLogin": "sign in",
+    "accountNotFoundInline": "no account found with this login",
+    "createWithLogin": "create account «{{login}}»",
+    "passwordsMismatch": "passwords do not match",
+    "passwordsMatch": "passwords match",
+    "back": "back",
+    "stepIndicator": "step {{current}} of {{total}}",
+    "avatarColor": "profile color",
+    "uploadAvatar": "upload avatar",
+    "removeAvatar": "remove avatar",
+    "createAccount": "create account",
+    "checking": "checking..."
   },
   "titlebar": {
     "wordmark": "zabor",
@@ -201,10 +308,16 @@
     },
     "voice": {
       "endCall": "end call",
+      "mute": "mute microphone",
+      "unmute": "unmute microphone",
+      "deafen": "mute playback",
+      "undeafen": "unmute playback",
       "ping": "ping",
       "offline": "offline",
       "voiceChannels": "voice channels",
-      "pingValue": "{{ping}} ms"
+      "pingValue": "{{ping}} ms",
+      "jitter": "jitter: {{jitter}} ms",
+      "loss": "loss: {{loss}}%"
     },
     "notifications": {
       "title": "notifications",
@@ -326,10 +439,13 @@
     "error": "error",
     "apply": "apply",
     "fileTooLarge": "max 5 MB",
+    "avatarTooLarge": "avatar is too large — please choose a smaller image",
+    "avatarCompressFailed": "failed to compress GIF avatar",
     "onlyImages": "images only",
     "invite": "invite",
     "channelMembers": "channel members",
-    "dismiss": "dismiss"
+    "dismiss": "dismiss",
+    "retry": "retry"
   },
   "achievements": {
     "title": "achievements",
@@ -341,6 +457,7 @@
     "unlocked": "✓ unlocked",
     "hiddenBadge": "hidden",
     "hoursUnit": " h",
+    "minutesUnit": " min",
     "summary": "{{unlocked}} / {{total}} unlocked",
     "first_channel": {
       "title": "pioneer",
@@ -357,6 +474,18 @@
     "soul_3": {
       "title": "orator",
       "description": "spend 100 hours in channels"
+    },
+    "marathon": {
+      "title": "couch marathoner",
+      "description": "spend 6 hours in a channel in one sitting"
+    },
+    "malysheva": {
+      "title": "talk show host",
+      "description": "talk for 15 minutes without a break"
+    },
+    "streamer": {
+      "title": "projectionist",
+      "description": "stream for 10 hours"
     },
     "crowd": {
       "title": "extra",
@@ -397,6 +526,10 @@
     "magnet": {
       "title": "magnet",
       "description": "add 20 friends"
+    },
+    "party_host": {
+      "title": "party host",
+      "description": "invite friends to channels 10 times"
     },
     "popular": {
       "title": "mayor of nowhere",
@@ -523,7 +656,8 @@
     "authThrottled": "too many sign-in attempts. try again in {{minutes}} min.",
     "captchaRequired": "enter code from image",
     "invalidCaptcha": "invalid code from image",
-    "expiredCaptcha": "code expired, refresh image"
+    "expiredCaptcha": "code expired, refresh image",
+    "sessionSaveError": "could not update the saved session. you may need to sign in again after restarting"
   },
   "updater": {
     "title": "zabor",
