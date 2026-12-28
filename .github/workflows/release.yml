@@ -54,6 +54,18 @@ jobs:
       - run: node scripts/native/prepare-libclang.cjs
       - run: node scripts/native/prepare-rnnoise.cjs
       - run: node scripts/native/prepare-webrtc.cjs
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          $nsisDir = "C:\Program Files (x86)\NSIS"
+          if (-not (Test-Path "$nsisDir\makensis.exe")) {
+            choco install nsis -y
+          }
+          if (-not (Test-Path "$nsisDir\makensis.exe")) {
+            Write-Error "NSIS makensis.exe was not found after install"
+            exit 1
+          }
+          "$nsisDir" >> $env:GITHUB_PATH
       - run: npm run typecheck
       - run: npm run hybrid:standard:check
       - run: npm run hybrid:account:check
