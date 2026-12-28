@@ -173,7 +173,7 @@ jobs:
           retention-days: 7
 
       - name: Publish GitHub Release
-        if: steps.meta.outputs.is_tag == 'true' && inputs.publish_release != false
+        if: steps.meta.outputs.is_tag == 'true' && (github.event_name != 'workflow_dispatch' || inputs.publish_release != false)
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
