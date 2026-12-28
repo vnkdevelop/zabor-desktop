@@ -19,6 +19,8 @@
 /rust/crates/zabor-native/assets/catalogs/*.json -text whitespace=cr-at-eol
 /licenses/native/texts/** -text
 /licenses/native/*.json -text
+/licenses/hybrid/texts/** -text
+/licenses/hybrid/*.json -text
 *.sh text eol=lf
 Dockerfile* text eol=lf
 *.yml text eol=lf
