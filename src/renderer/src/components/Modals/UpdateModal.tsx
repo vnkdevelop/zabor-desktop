@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { X, ArrowSquareOut, DownloadSimple, Sparkle, ArrowRight, CheckCircle, Warning } from '@phosphor-icons/react';
 import { useAppStore } from '../../store/useAppStore';
 import { play, animate, spring, utils, springs, EASE_OUT, DUR, prefersReducedMotion } from '../../lib/anime';
+import { ReleaseNotesMarkdown } from './ReleaseNotesMarkdown';
 
 interface UpdateModalProps {
   onClose: () => void;
@@ -335,8 +336,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ onClose }) => {
               <label className="text-xs font-bold text-textMuted mb-2 block tracking-wider">
                 {t('modals.update.whatsNew', 'что нового')}
               </label>
-              <div className="glass-field rounded-xl p-3.5 max-h-[160px] overflow-y-auto text-sm text-white/90 whitespace-pre-wrap leading-relaxed">
-                {updateInfo.releaseNotes}
+              <div className="glass-field rounded-xl p-3.5 max-h-[220px] overflow-y-auto text-sm text-white/90 leading-relaxed">
+                <ReleaseNotesMarkdown
+                  content={updateInfo.releaseNotes}
+                  onOpenUrl={(url) => window.windowControls.openExternalUrl(url)}
+                />
               </div>
             </>
           ) : (

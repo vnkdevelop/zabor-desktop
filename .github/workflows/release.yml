@@ -57,7 +57,13 @@ jobs:
       - run: npm run typecheck
       - run: npm run hybrid:standard:check
       - run: npm run hybrid:account:check
-      - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked
+      - run: npm run hybrid:legacy-update:check
+      - run: npm run hybrid:audio:check
+      - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked electron_migration
+      - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked hybrid_update
+      - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked attestation
+      - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked release::tests
+      - run: cargo check --manifest-path src-tauri/Cargo.toml --features hybrid-standard --locked
 
   release:
     needs: verify
@@ -66,6 +72,8 @@ jobs:
     environment: release
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -149,8 +157,21 @@ jobs:
           TAG: ${{ github.ref_name }}
           CHANNEL: ${{ steps.meta.outputs.channel }}
         run: |
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
           $assets = Get-ChildItem "release/ci" -File | ForEach-Object { $_.FullName }
-          $argsList = @("release", "create", $env:TAG) + $assets + @("--title", $env:TAG, "--generate-notes")
+          $exeCount = @(Get-ChildItem "release/ci" -File -Filter "*.exe").Count
+          if ($exeCount -ne 1) {
+            Write-Error "Expected exactly one .exe installer asset in release/ci, found $exeCount"
+            exit 1
+          }
+          $tagNotes = (git tag -l --format="%(contents)" $env:TAG | Out-String).Trim()
+          $title = "ZABOR $env:TAG"
+          $argsList = @("release", "create", $env:TAG) + $assets + @("--title", $title)
+          if ($tagNotes) {
+            $argsList += "--notes-from-tag"
+          } else {
+            $argsList += "--generate-notes"
+          }
           if ($env:CHANNEL -eq "beta") {
             $argsList += "--prerelease"
           }

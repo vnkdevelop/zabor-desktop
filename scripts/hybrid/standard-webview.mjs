@@ -5,10 +5,10 @@ import { noReparseChain, sha256 } from './hybrid-package.mjs';
 
 export const bootstrapper = Object.freeze({
   url: 'https://go.microsoft.com/fwlink/p/?LinkId=2124703',
-  sha256: 'fc2972da71d43e0c57b8d85a5cb9b200ed221f723cf43052d08ca722eb0bb22e',
-  size: 1826528,
+  sha256: '63e5bf691a7ef836950a28ab98dca63a0572bdadabe15a69588e61cf7f1812a1',
+  size: 1997576,
   publisher: 'Microsoft Corporation',
-  signatureVerifiedAt: '2026-11-23',
+  signatureVerifiedAt: '2026-12-28',
 });
 
 export function verifyBootstrapper(file) {
