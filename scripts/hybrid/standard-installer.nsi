@@ -98,10 +98,12 @@ Var LegacyCmd
 Var LegacyDir
 Var LegacyExit
 Var InstallSizeKB
+Var ElectronUninstalled
 !include "${HYBRID_INCLUDE}"
 
 !macro CleanupLegacyInstallations
   SetRegView 64
+  StrCpy $ElectronUninstalled 0
   ClearErrors
   ReadRegStr $LegacyCmd HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\78907a04-78f9-5572-a0a0-b54021659577" "QuietUninstallString"
   ReadRegStr $LegacyDir HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\78907a04-78f9-5572-a0a0-b54021659577" "InstallLocation"
@@ -114,7 +116,11 @@ Var InstallSizeKB
   StrCmp $LegacyDir "" +2 0
   StrCpy $LegacyCmd '$LegacyCmd --keep-app-data _?=$LegacyDir'
   ExecWait '$LegacyCmd' $LegacyExit
+  StrCpy $ElectronUninstalled 1
   Sleep 500
+  StrCmp $LegacyDir "" +3 0
+  Delete "$LegacyDir\Uninstall ZABOR.exe"
+  RMDir "$LegacyDir"
   electron_hklm_guid_done:
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\78907a04-78f9-5572-a0a0-b54021659577"
 
@@ -130,7 +136,11 @@ Var InstallSizeKB
   StrCmp $LegacyDir "" +2 0
   StrCpy $LegacyCmd '$LegacyCmd --keep-app-data _?=$LegacyDir'
   ExecWait '$LegacyCmd' $LegacyExit
+  StrCpy $ElectronUninstalled 1
   Sleep 500
+  StrCmp $LegacyDir "" +3 0
+  Delete "$LegacyDir\Uninstall ZABOR.exe"
+  RMDir "$LegacyDir"
   electron_hkcu_guid_done:
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\78907a04-78f9-5572-a0a0-b54021659577"
 
@@ -146,7 +156,11 @@ Var InstallSizeKB
   StrCmp $LegacyDir "" +2 0
   StrCpy $LegacyCmd '$LegacyCmd --keep-app-data _?=$LegacyDir'
   ExecWait '$LegacyCmd' $LegacyExit
+  StrCpy $ElectronUninstalled 1
   Sleep 500
+  StrCmp $LegacyDir "" +3 0
+  Delete "$LegacyDir\Uninstall ZABOR.exe"
+  RMDir "$LegacyDir"
   electron_hklm_name_done:
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZABOR"
 
@@ -162,7 +176,11 @@ Var InstallSizeKB
   StrCmp $LegacyDir "" +2 0
   StrCpy $LegacyCmd '$LegacyCmd --keep-app-data _?=$LegacyDir'
   ExecWait '$LegacyCmd' $LegacyExit
+  StrCpy $ElectronUninstalled 1
   Sleep 500
+  StrCmp $LegacyDir "" +3 0
+  Delete "$LegacyDir\Uninstall ZABOR.exe"
+  RMDir "$LegacyDir"
   electron_hkcu_name_done:
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZABOR"
 
@@ -175,32 +193,18 @@ Var InstallSizeKB
   FileClose $OwnerFile
   StrCmpS $OwnerValue "com.zabor.desktop" clean_pf_done clean_pf_leftovers
   clean_pf_leftovers:
-  IfFileExists "$INSTDIR\Uninstall ZABOR.exe" 0 +2
+  StrCmp $ElectronUninstalled 1 clean_pf_run_delete
+  IfFileExists "$INSTDIR\Uninstall ZABOR.exe" clean_pf_exec_uninstall
+  IfFileExists "$INSTDIR\resources.pak" clean_pf_run_delete
+  IfFileExists "$INSTDIR\LICENSE.electron.txt" clean_pf_run_delete clean_pf_done
+  clean_pf_exec_uninstall:
   ExecWait '$\"$INSTDIR\Uninstall ZABOR.exe$\" /allusers /S --keep-app-data _?=$INSTDIR' $LegacyExit
-  Delete "$INSTDIR\Uninstall ZABOR.exe"
-  Delete "$INSTDIR\uninstallerIcon.ico"
-  Delete "$INSTDIR\ZABOR.exe"
-  Delete "$INSTDIR\chrome_100_percent.pak"
-  Delete "$INSTDIR\chrome_200_percent.pak"
-  Delete "$INSTDIR\d3dcompiler_47.dll"
-  Delete "$INSTDIR\ffmpeg.dll"
-  Delete "$INSTDIR\icudtl.dat"
-  Delete "$INSTDIR\libEGL.dll"
-  Delete "$INSTDIR\libGLESv2.dll"
-  Delete "$INSTDIR\LICENSE.electron.txt"
-  Delete "$INSTDIR\LICENSES.chromium.html"
-  Delete "$INSTDIR\resources.pak"
-  Delete "$INSTDIR\snapshot_blob.bin"
-  Delete "$INSTDIR\v8_context_snapshot.bin"
-  Delete "$INSTDIR\vk_swiftshader.dll"
-  Delete "$INSTDIR\vk_swiftshader_icd.json"
-  Delete "$INSTDIR\vulkan-1.dll"
-  Delete "$INSTDIR\dxcompiler.dll"
-  Delete "$INSTDIR\dxil.dll"
-  Delete "$INSTDIR\dxwebsetup.exe"
+  clean_pf_run_delete:
+  Sleep 500
   RMDir /r "$INSTDIR\locales"
   RMDir /r "$INSTDIR\resources"
   RMDir /r "$INSTDIR\swiftshader"
+  Delete "$INSTDIR\*.*"
   RMDir "$INSTDIR"
   clean_pf_done:
 
@@ -210,9 +214,17 @@ Var InstallSizeKB
   IfFileExists "$LegacyDir\Uninstall.exe" 0 +3
   ExecWait '$\"$LegacyDir\Uninstall.exe$\" /S _?=$LegacyDir' $LegacyExit
   Sleep 300
-  Delete "$LegacyDir\Uninstall.exe"
-  Delete "$LegacyDir\.hybrid-owner"
+  IfFileExists "$LegacyDir\.hybrid-owner" 0 clean_old_hybrid_done
+  ClearErrors
+  FileOpen $OwnerFile "$LegacyDir\.hybrid-owner" r
+  IfErrors clean_old_hybrid_done
+  FileRead $OwnerFile $OwnerValue
+  FileClose $OwnerFile
+  StrCmpS $OwnerValue "com.zabor.hybrid" 0 clean_old_hybrid_done
+  RMDir /r "$LegacyDir\legal"
+  Delete "$LegacyDir\*.*"
   RMDir "$LegacyDir"
+  clean_old_hybrid_done:
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid"
 
   ReadRegStr $LegacyDir HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid.private" "InstallLocation"
@@ -221,9 +233,17 @@ Var InstallSizeKB
   IfFileExists "$LegacyDir\Uninstall.exe" 0 +3
   ExecWait '$\"$LegacyDir\Uninstall.exe$\" /S _?=$LegacyDir' $LegacyExit
   Sleep 300
-  Delete "$LegacyDir\Uninstall.exe"
-  Delete "$LegacyDir\.hybrid-owner"
+  IfFileExists "$LegacyDir\.hybrid-owner" 0 clean_old_private_done
+  ClearErrors
+  FileOpen $OwnerFile "$LegacyDir\.hybrid-owner" r
+  IfErrors clean_old_private_done
+  FileRead $OwnerFile $OwnerValue
+  FileClose $OwnerFile
+  StrCmpS $OwnerValue "com.zabor.hybrid.private" 0 clean_old_private_done
+  RMDir /r "$LegacyDir\legal"
+  Delete "$LegacyDir\*.*"
   RMDir "$LegacyDir"
+  clean_old_private_done:
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid.private"
 
   SetShellVarContext all
@@ -605,6 +625,7 @@ Section "zabor"
   CreateShortcut "$DESKTOP\ZABOR.lnk" "$INSTDIR\ZABOR.exe" "" "$INSTDIR\ZABOR.exe" 0 SW_SHOWNORMAL "" "ZABOR - Разговорчики"
   CreateShortcut "$SMPROGRAMS\ZABOR.lnk" "$INSTDIR\ZABOR.exe" "" "$INSTDIR\ZABOR.exe" 0 SW_SHOWNORMAL "" "ZABOR - Разговорчики"
   ${GetSize} "$INSTDIR" "/S=0K" $InstallSizeKB $1 $2
+  ClearErrors
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "DisplayName" "ZABOR ${HYBRID_VERSION}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "DisplayVersion" "${HYBRID_VERSION}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "Publisher" "vnkdevelop"
@@ -642,6 +663,13 @@ Function HybridLaunch
   Delete "$PLUGINSDIR\zabor-hybrid-splash.exe"
   launch_exec:
   SetOutPath "$INSTDIR"
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\zabor-hybrid-launch.exe" "${HYBRID_UPDATER}"
+  StrCpy $0 1
+  ClearErrors
+  ExecWait '$\"$PLUGINSDIR\zabor-hybrid-launch.exe$\" --launch-installed' $0
+  Delete "$PLUGINSDIR\zabor-hybrid-launch.exe"
+  StrCmp $0 0 launch_done
   Exec '$\"$WINDIR\explorer.exe$\" $\"$INSTDIR\ZABOR.exe$\"'
   launch_done:
 FunctionEnd

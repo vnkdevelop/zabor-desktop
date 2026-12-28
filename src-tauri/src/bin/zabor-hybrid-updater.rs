@@ -19,6 +19,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if arguments.as_slice() == ["--reset-hybrid-data"] { return hybrid_update::reset_local_data().map_err(Into::into); }
     if arguments.as_slice() == ["--close-installed-hybrid"] { return zabor_desktop_platform::install_lease::close_installed_hybrid().map_err(Into::into); }
     if arguments.as_slice() == ["--close-legacy-splash"] { return zabor_desktop_platform::install_lease::close_legacy_updater_splash().map_err(Into::into); }
+    if arguments.as_slice() == ["--launch-installed"] { return zabor_desktop_platform::install_handoff::launch_installed_unelevated().map_err(Into::into); }
     let [route, descriptor] = arguments.as_slice() else { return Err("hybrid-update-helper-arguments-rejected".into()); };
     if route != "--hybrid-update-handoff" { return Err("hybrid-update-helper-arguments-rejected".into()); }
     let directory = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("hybrid-update-storage-rejected")?).join("zabor-desktop-hybrid/updater");

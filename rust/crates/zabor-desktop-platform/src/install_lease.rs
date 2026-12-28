@@ -135,6 +135,7 @@ pub fn close_installed_hybrid() -> Result<(), &'static str> {
     let message = unsafe { RegisterWindowMessageW(w!("ZABOR.Hybrid.CloseForSetup")) };
     if message == 0 { return Err(ERROR); }
     let mut handled_pids = std::collections::BTreeSet::new();
+    let mut closed_any = false;
     for (window, pid) in windows {
         if pid == 0 || pid == std::process::id() || handled_pids.contains(&pid) { continue; }
         let Ok(process) = ProcessExit::capture(pid) else { continue; };
@@ -150,22 +151,58 @@ pub fn close_installed_hybrid() -> Result<(), &'static str> {
         let is_electron_class = class_name == "Chrome_WidgetWin_1";
         if !is_tauri_class && !is_electron_class { continue; }
         handled_pids.insert(pid);
+        closed_any = true;
         if is_tauri_class {
             let mut response = 0;
             let delivered = unsafe { SendMessageTimeoutW(window, message, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, Some(&mut response)) };
             if delivered.0 != 0 && response == 1 {
-                let _ = process.wait_exited(deadline.saturating_duration_since(Instant::now()));
+                if process.wait_exited(Duration::from_secs(8).min(deadline.saturating_duration_since(Instant::now()))).is_ok() {
+                    continue;
+                }
+            }
+            let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            if process.wait_exited(Duration::from_secs(3).min(deadline.saturating_duration_since(Instant::now()))).is_ok() {
                 continue;
             }
+            let _ = close_legacy_tray_process(&process, true);
+            let _ = process.wait_exited(deadline.saturating_duration_since(Instant::now()));
+            continue;
         }
         let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        match process.wait_exited(Duration::from_secs(5)) {
+        match process.wait_exited(Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now()))) {
             Ok(_) => continue,
             Err("private-update-original-process-still-running") => {}
             Err(_) => continue,
         }
-        let _ = close_legacy_tray_process(&process);
+        let _ = close_legacy_tray_process(&process, true);
         let _ = process.wait_exited(deadline.saturating_duration_since(Instant::now()));
+    }
+
+    let mut pids = vec![0_u32; 1024];
+    let mut bytes_returned = 0_u32;
+    loop {
+        let buffer_bytes = (pids.len() * std::mem::size_of::<u32>()) as u32;
+        if unsafe { windows::Win32::System::ProcessStatus::EnumProcesses(pids.as_mut_ptr(), buffer_bytes, &mut bytes_returned) }.is_err() {
+            break;
+        }
+        let count = (bytes_returned as usize) / std::mem::size_of::<u32>();
+        if count < pids.len() || pids.len() >= 16384 {
+            pids.truncate(count);
+            break;
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+    for pid in pids {
+        if pid == 0 || pid == std::process::id() || handled_pids.contains(&pid) { continue; }
+        let Ok(process) = ProcessExit::capture(pid) else { continue; };
+        if !is_target_image(&process.identity().image) { continue; }
+        handled_pids.insert(pid);
+        closed_any = true;
+        let _ = close_legacy_tray_process(&process, true);
+        let _ = process.wait_exited(Duration::from_secs(5).min(deadline.saturating_duration_since(Instant::now())));
+    }
+    if closed_any {
+        std::thread::sleep(Duration::from_millis(500));
     }
     Ok(())
 }
@@ -198,14 +235,14 @@ pub fn close_legacy_updater_splash() -> Result<(), &'static str> {
         let Ok(process) = ProcessExit::capture(pid) else { continue; };
         let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         if process.wait_exited(Duration::from_secs(2)).is_err() {
-            let _ = close_legacy_tray_process(&process);
+            let _ = close_legacy_tray_process(&process, true);
             let _ = process.wait_exited(Duration::from_secs(3));
         }
     }
     Ok(())
 }
 
-fn close_legacy_tray_process(process: &ProcessExit) -> Result<(), &'static str> {
+fn close_legacy_tray_process(process: &ProcessExit, force: bool) -> Result<(), &'static str> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::RestartManager::*;
@@ -219,8 +256,9 @@ fn close_legacy_tray_process(process: &ProcessExit) -> Result<(), &'static str> 
         dwProcessId: process.identity().process_id,
         ProcessStartTime: FILETIME { dwLowDateTime: created_at as u32, dwHighDateTime: (created_at >> 32) as u32 },
     };
+    let flags = if force { RmForceShutdown.0 as u32 } else { 0 };
     let result = unsafe { RmRegisterResources(session, None, Some(&[target]), None).ok()
-        .and_then(|_| RmShutdown(session, 0, None).ok()) };
+        .and_then(|_| RmShutdown(session, flags, None).ok()) };
     unsafe { RmEndSession(session) }.ok().map_err(|_| ERROR)?;
     result.map_err(|_| ERROR)
 }

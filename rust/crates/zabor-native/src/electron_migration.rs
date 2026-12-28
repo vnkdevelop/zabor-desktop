@@ -17,8 +17,6 @@ const MAX_LEGACY_BYTES: usize = 2 * 1024 * 1024;
 const AUDIO_SETTING_KEYS: &[&str] = &[
     "inputVolume",
     "outputVolume",
-    "selectedInput",
-    "selectedOutput",
     "noiseSuppression",
     "language",
     "micThresholdMode",
@@ -343,6 +341,8 @@ mod tests {
 
         let settings = profile.read_settings().unwrap();
         assert_eq!(settings["inputVolume"], 120.0);
+        assert!(settings.get("selectedInput").is_none());
+        assert!(settings.get("selectedOutput").is_none());
         assert_eq!(settings["language"], "ru");
         assert_eq!(settings["relayOnly"], true);
         assert_eq!(settings["nativeDesktop"]["openAtLogin"], true);

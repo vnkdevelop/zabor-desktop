@@ -181,8 +181,13 @@ pub fn hybrid_install_root() -> Result<PathBuf, &'static str> {
 pub fn run_elevated_installer(installer: &Path, parameters: &str) -> Result<u32, &'static str> {
     use windows::core::w;
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
-    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     if !crate::install_snapshot::absolute(installer)
@@ -191,11 +196,22 @@ pub fn run_elevated_installer(installer: &Path, parameters: &str) -> Result<u32,
     {
         return Err(FAILURE);
     }
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize(); }
+            }
+        }
+    }
+    let _com = ComGuard(com_hr.is_ok());
+
     let file_w: Vec<u16> = installer.as_os_str().encode_wide().chain(Some(0)).collect();
     let params_w: Vec<u16> = parameters.encode_utf16().chain(Some(0)).collect();
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
         lpVerb: w!("runas"),
         lpFile: PCWSTR(file_w.as_ptr()),
         lpParameters: PCWSTR(params_w.as_ptr()),
@@ -218,6 +234,94 @@ pub fn run_elevated_installer(installer: &Path, parameters: &str) -> Result<u32,
     }
     code_result?;
     Ok(exit_code)
+}
+
+pub fn launch_installed_unelevated() -> Result<(), &'static str> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{
+        CreateProcessWithTokenW, OpenProcess, OpenProcessToken, LOGON_WITH_PROFILE,
+        PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+
+    let root = hybrid_install_root()?;
+    let exe = root.join("ZABOR.exe");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).share_mode(1).custom_flags(0x00200000);
+    let image = options.open(&exe).map_err(|_| FAILURE)?;
+    if !image.metadata().map_err(|_| FAILURE)?.is_file() || !single_link_file(&image) {
+        return Err(FAILURE);
+    }
+    drop(image);
+
+    let shell_window = unsafe { GetShellWindow() };
+    if shell_window.0.is_null() {
+        return Err(FAILURE);
+    }
+    let mut shell_pid = 0_u32;
+    unsafe { GetWindowThreadProcessId(shell_window, Some(&mut shell_pid)) };
+    if shell_pid == 0 {
+        return Err(FAILURE);
+    }
+    let shell_process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid) }
+        .map_err(|_| FAILURE)?;
+    let shell_process = unsafe { OwnedHandle::from_raw_handle(shell_process.0) };
+
+    let mut shell_token = HANDLE::default();
+    unsafe { OpenProcessToken(native(&shell_process), TOKEN_DUPLICATE, &mut shell_token) }
+        .map_err(|_| FAILURE)?;
+    let shell_token = unsafe { OwnedHandle::from_raw_handle(shell_token.0) };
+
+    let mut primary_token = HANDLE::default();
+    let desired_access = TOKEN_ASSIGN_PRIMARY
+        | TOKEN_DUPLICATE
+        | TOKEN_QUERY
+        | TOKEN_ADJUST_DEFAULT
+        | TOKEN_ADJUST_SESSIONID;
+    unsafe {
+        DuplicateTokenEx(
+            native(&shell_token),
+            desired_access,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary_token,
+        )
+    }
+    .map_err(|_| FAILURE)?;
+    let primary_token = unsafe { OwnedHandle::from_raw_handle(primary_token.0) };
+
+    let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dir_w: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut proc_info = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessWithTokenW(
+            native(&primary_token),
+            LOGON_WITH_PROFILE,
+            PCWSTR(exe_w.as_ptr()),
+            None,
+            Default::default(),
+            None,
+            PCWSTR(dir_w.as_ptr()),
+            &startup,
+            &mut proc_info,
+        )
+    }
+    .map_err(|_| FAILURE)?;
+    unsafe {
+        let _ = CloseHandle(proc_info.hThread);
+        let _ = CloseHandle(proc_info.hProcess);
+    }
+    Ok(())
 }
 
 impl Transfer {
