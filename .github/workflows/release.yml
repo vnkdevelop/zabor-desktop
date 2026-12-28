@@ -188,9 +188,10 @@ jobs:
             exit 1
           }
           $tagNotes = (git tag -l --format="%(contents)" $env:TAG | Out-String).Trim()
+          $isDefaultNote = ($tagNotes -eq "Release $env:TAG") -or ($tagNotes -eq "Beta release $env:TAG")
           $title = "ZABOR $env:TAG"
           $argsList = @("release", "create", $env:TAG) + $assets + @("--title", $title)
-          if ($tagNotes) {
+          if ($tagNotes -and -not $isDefaultNote) {
             $argsList += "--notes-from-tag"
           } else {
             $argsList += "--generate-notes"
