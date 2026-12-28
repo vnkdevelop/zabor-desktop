@@ -69,7 +69,12 @@ jobs:
       - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked hybrid_update
       - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked attestation
       - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked release::tests
-      - run: cargo check --manifest-path src-tauri/Cargo.toml --features hybrid-standard --locked
+      - name: Check hybrid Tauri binary
+        shell: pwsh
+        run: |
+          node node_modules/vite/bin/vite.js build --config vite.hybrid.config.ts --mode hybrid-standard
+          $env:TAURI_CONFIG = Get-Content -Raw "src-tauri/tauri.hybrid.conf.json"
+          cargo check --manifest-path rust/Cargo.toml -p zabor-hybrid-prototype --bin zabor-hybrid --no-default-features --features hybrid-standard --locked
 
   secrets:
     runs-on: ubuntu-latest

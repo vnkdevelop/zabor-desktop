@@ -77,7 +77,6 @@ jobs:
       - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked hybrid_update
       - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked attestation
       - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked release::tests
-      - run: cargo check --manifest-path src-tauri/Cargo.toml --features hybrid-standard --locked
 
   release:
     needs: verify
