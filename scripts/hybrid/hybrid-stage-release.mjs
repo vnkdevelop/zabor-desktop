@@ -21,7 +21,8 @@ const npmCacheCandidates = (() => {
   push(process.env.npm_config_cache);
   push(process.env.NPM_CONFIG_CACHE);
   try {
-    push(runCmd(['npm', 'config', 'get', 'cache'], repository));
+    const result = spawnSync('npm config get cache', { cwd: repository, shell: true, windowsHide: true, encoding: 'utf8' });
+    if (!result.error && result.status === 0) push(result.stdout);
   } catch {}
   if (localAppData) push(path.join(localAppData, 'npm-cache'));
   if (process.env.APPDATA) push(path.join(process.env.APPDATA, 'npm-cache'));

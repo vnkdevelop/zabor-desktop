@@ -150,7 +150,8 @@ jobs:
         env:
           CI: "true"
         run: |
-          Write-Host "npm cache: $(npm config get cache)"
+          $env:npm_config_cache = (npm config get cache).Trim()
+          Write-Host "npm cache: $env:npm_config_cache"
           node -e "import('node:fs').then(async fs=>{const os=await import('node:os'),path=await import('node:path');const {collectHybridLegal}=await import('./scripts/hybrid/hybrid-stage-release.mjs');const {collectRuntime}=await import('./scripts/hybrid/standard-runtime.mjs');const {resolveBootstrapper}=await import('./scripts/hybrid/standard-webview.mjs');const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'zabor-preflight-'));try{const stage=fs.mkdtempSync(path.join(tmp,'stage-'));const payload=collectHybridLegal(stage);collectRuntime(payload);await resolveBootstrapper();console.log('PREFLIGHT_OK');}finally{fs.rmSync(tmp,{recursive:true,force:true});}})"
 
       - name: Build installer and release assets
@@ -160,6 +161,7 @@ jobs:
           ZABOR_CLIENT_CHANNEL: official
           ZABOR_CLIENT_SECRET: ${{ secrets.ZABOR_CLIENT_SECRET }}
         run: |
+          $env:npm_config_cache = (npm config get cache).Trim()
           New-Item -ItemType Directory -Force -Path "release/ci" | Out-Null
           npm run hybrid:build
           Copy-Item "release/hybrid/*" "release/ci/" -Force
