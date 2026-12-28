@@ -44,12 +44,12 @@ test('ordinary NSIS has agreement and explicit data retention while updates skip
   assert.match(installer, /VIAddVersionKey "CompanyName" "vnkdevelop"/);
   assert.match(installer, /VIAddVersionKey "Comments" "ZABOR - Разговорчики"/);
   assert.match(installer, /VIAddVersionKey "LegalCopyright" "Copyright © 2026 ZABOR"/);
-  assert.match(installer, /!insertmacro CleanupLegacyInstallations/);
-  assert.match(installer, /--updated[\s\S]*StrCpy \$LegacyUpdate 1/);
+  assert.match(installer, /\/UPDATE[\s\S]*StrCpy \$UpdateMode 1/);
   assert.match(installer, /--force-run[\s\S]*StrCpy \$ForceRun 1/);
   assert.match(installer, /--close-installed-hybrid/);
-  assert.match(installer, /--close-legacy-splash/);
+  assert.match(installer, /--launch-installed/);
   assert.match(installer, /explorer\.exe[\s\S]*ZABOR\.exe/);
+  assert.doesNotMatch(installer, /CleanupLegacyInstallations|78907a04-78f9-5572-a0a0-b54021659577|com\.zabor\.hybrid\.private|--close-legacy-splash|--updated/);
   assert.match(installer, /HKLM "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\com\.zabor\.desktop"/);
   assert.match(installer, /StrCpy \$KeepData 1/);
   assert.match(installer, /Page custom HybridDataPage HybridDataLeave/);

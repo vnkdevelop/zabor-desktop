@@ -1193,12 +1193,6 @@ fn run_hybrid(route: hybrid_startup::Route) -> Result<(), Box<dyn std::error::Er
     let _installation_lease = zabor_desktop_platform::install_lease::InstallLease::hybrid_client()?;
     let configuration = hybrid_startup::Configuration::production()?;
     let owner = std::sync::Arc::new(configuration.open_owner()?);
-    if let Some(roaming) = std::env::var_os("APPDATA") {
-        zabor_native::electron_migration::migrate_from_electron_if_needed(
-            std::path::Path::new(&roaming),
-            &owner.profile(),
-        );
-    }
     run_production_owner(&configuration, owner, route == hybrid_startup::Route::Minimized)
 }
 

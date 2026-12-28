@@ -41,7 +41,6 @@ pub mod chat_transport;
 pub mod conn_fsm;
 pub mod critical_intents;
 pub mod dispatch;
-pub mod electron_migration;
 #[cfg(feature = "native-media")]
 pub mod file_grants;
 #[cfg(feature = "native-media")]

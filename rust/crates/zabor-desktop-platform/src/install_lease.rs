@@ -99,11 +99,6 @@ pub fn close_installed_hybrid() -> Result<(), &'static str> {
             targets.push(candidate);
         }
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        targets.push(PathBuf::from(&local).join("Programs").join("ZABOR").join("zabor-hybrid.exe"));
-        targets.push(PathBuf::from(&local).join("Programs").join("ZABOR").join("ZABOR.exe"));
-        targets.push(PathBuf::from(&local).join("Programs").join("ZABOR Hybrid Private").join("zabor-hybrid-private.exe"));
-    }
 
     let is_target_image = |image: &std::path::Path| -> bool {
         if targets.iter().any(|t| t.as_os_str().eq_ignore_ascii_case(image.as_os_str())) {
@@ -111,7 +106,7 @@ pub fn close_installed_hybrid() -> Result<(), &'static str> {
         }
         matches!(
             image.file_name().and_then(|n| n.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
-            Some("zabor.exe" | "zabor-desktop.exe" | "zabor-hybrid.exe" | "zabor-hybrid-private.exe")
+            Some("zabor.exe")
         )
     };
 
@@ -148,33 +143,21 @@ pub fn close_installed_hybrid() -> Result<(), &'static str> {
         if length <= 0 { continue; }
         let class_name = String::from_utf16_lossy(&class[..length as usize]);
         let is_tauri_class = class_name == "Tauri Window" || class_name == "Window Class";
-        let is_electron_class = class_name == "Chrome_WidgetWin_1";
-        if !is_tauri_class && !is_electron_class { continue; }
+        if !is_tauri_class { continue; }
         handled_pids.insert(pid);
         closed_any = true;
-        if is_tauri_class {
-            let mut response = 0;
-            let delivered = unsafe { SendMessageTimeoutW(window, message, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, Some(&mut response)) };
-            if delivered.0 != 0 && response == 1 {
-                if process.wait_exited(Duration::from_secs(8).min(deadline.saturating_duration_since(Instant::now()))).is_ok() {
-                    continue;
-                }
-            }
-            let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-            if process.wait_exited(Duration::from_secs(3).min(deadline.saturating_duration_since(Instant::now()))).is_ok() {
+        let mut response = 0;
+        let delivered = unsafe { SendMessageTimeoutW(window, message, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, Some(&mut response)) };
+        if delivered.0 != 0 && response == 1 {
+            if process.wait_exited(Duration::from_secs(8).min(deadline.saturating_duration_since(Instant::now()))).is_ok() {
                 continue;
             }
-            let _ = close_legacy_tray_process(&process, true);
-            let _ = process.wait_exited(deadline.saturating_duration_since(Instant::now()));
-            continue;
         }
         let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        match process.wait_exited(Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now()))) {
-            Ok(_) => continue,
-            Err("private-update-original-process-still-running") => {}
-            Err(_) => continue,
+        if process.wait_exited(Duration::from_secs(3).min(deadline.saturating_duration_since(Instant::now()))).is_ok() {
+            continue;
         }
-        let _ = close_legacy_tray_process(&process, true);
+        let _ = terminate_owned_process(&process, true);
         let _ = process.wait_exited(deadline.saturating_duration_since(Instant::now()));
     }
 
@@ -198,7 +181,7 @@ pub fn close_installed_hybrid() -> Result<(), &'static str> {
         if !is_target_image(&process.identity().image) { continue; }
         handled_pids.insert(pid);
         closed_any = true;
-        let _ = close_legacy_tray_process(&process, true);
+        let _ = terminate_owned_process(&process, true);
         let _ = process.wait_exited(Duration::from_secs(5).min(deadline.saturating_duration_since(Instant::now())));
     }
     if closed_any {
@@ -207,47 +190,12 @@ pub fn close_installed_hybrid() -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn close_legacy_updater_splash() -> Result<(), &'static str> {
-    use std::time::Duration;
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::{HWND, LPARAM, TRUE, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::*;
-
-    unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
-        let windows = unsafe { &mut *(data.0 as *mut Vec<(HWND, u32)>) };
-        let mut title = [0_u16; 64];
-        let length = unsafe { GetWindowTextW(window, &mut title) };
-        if length > 0 {
-            let text = String::from_utf16_lossy(&title[..length as usize]);
-            if text.eq_ignore_ascii_case("ZaborUpdater") {
-                let mut pid = 0;
-                unsafe { GetWindowThreadProcessId(window, Some(&mut pid)); }
-                windows.push((window, pid));
-            }
-        }
-        TRUE
-    }
-
-    let mut windows = Vec::new();
-    unsafe { EnumWindows(Some(visit), LPARAM((&mut windows as *mut Vec<(HWND, u32)>) as isize)) }.map_err(|_| "hybrid-close-splash-failed")?;
-    for (window, pid) in windows {
-        if pid == 0 || pid == std::process::id() { continue; }
-        let Ok(process) = ProcessExit::capture(pid) else { continue; };
-        let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        if process.wait_exited(Duration::from_secs(2)).is_err() {
-            let _ = close_legacy_tray_process(&process, true);
-            let _ = process.wait_exited(Duration::from_secs(3));
-        }
-    }
-    Ok(())
-}
-
-fn close_legacy_tray_process(process: &ProcessExit, force: bool) -> Result<(), &'static str> {
+fn terminate_owned_process(process: &ProcessExit, force: bool) -> Result<(), &'static str> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::RestartManager::*;
 
-    const ERROR: &str = "hybrid-setup-close-legacy-tray-failed";
+    const ERROR: &str = "hybrid-setup-terminate-process-failed";
     let mut session = 0;
     let mut key = [0_u16; (CCH_RM_SESSION_KEY + 1) as usize];
     unsafe { RmStartSession(&mut session, None, PWSTR(key.as_mut_ptr())) }.ok().map_err(|_| ERROR)?;

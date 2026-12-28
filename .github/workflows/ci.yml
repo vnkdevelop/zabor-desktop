@@ -65,7 +65,6 @@ jobs:
       - run: npm run hybrid:account:check
       - run: npm run hybrid:legacy-update:check
       - run: npm run hybrid:audio:check
-      - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked electron_migration
       - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked hybrid_update
       - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked attestation
       - run: cargo test --manifest-path rust/Cargo.toml -p zabor-native --lib --locked release::tests

@@ -291,8 +291,7 @@ pub fn reset_local_data() -> Result<()> {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("hybrid-reset-environment-rejected")?);
     let native = roaming.join("zabor-desktop-hybrid/native-profile");
     let webview = local.join("zabor-desktop-hybrid/webview");
-    let legacy = roaming.join("zabor-desktop");
-    reset_roots(&[native, webview, legacy])
+    reset_roots(&[native, webview])
 }
 
 fn reset_roots(roots: &[PathBuf]) -> Result<()> {
