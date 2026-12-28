@@ -145,6 +145,14 @@ jobs:
       - run: node scripts/native/prepare-rnnoise.cjs
       - run: node scripts/native/prepare-webrtc.cjs
 
+      - name: Preflight legal staging and runtime assets
+        shell: pwsh
+        env:
+          CI: "true"
+        run: |
+          Write-Host "npm cache: $(npm config get cache)"
+          node -e "import('node:fs').then(async fs=>{const os=await import('node:os'),path=await import('node:path');const {collectHybridLegal}=await import('./scripts/hybrid/hybrid-stage-release.mjs');const {collectRuntime}=await import('./scripts/hybrid/standard-runtime.mjs');const {resolveBootstrapper}=await import('./scripts/hybrid/standard-webview.mjs');const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'zabor-preflight-'));try{const stage=fs.mkdtempSync(path.join(tmp,'stage-'));const payload=collectHybridLegal(stage);collectRuntime(payload);await resolveBootstrapper();console.log('PREFLIGHT_OK');}finally{fs.rmSync(tmp,{recursive:true,force:true});}})"
+
       - name: Build installer and release assets
         shell: pwsh
         env:

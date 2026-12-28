@@ -10,7 +10,23 @@ const repository = path.resolve(here, '../..');
 const cargoHome = process.env.CARGO_HOME || path.join(process.env.USERPROFILE, '.cargo');
 const cargo = path.join(cargoHome, 'bin/cargo.exe');
 const localAppData = process.env.LOCALAPPDATA;
-const npmCache = path.join(localAppData, 'npm-cache/_cacache');
+const npmCacheCandidates = (() => {
+  const roots = [];
+  const push = value => {
+    if (typeof value === 'string' && value.trim()) {
+      const candidate = path.join(value.trim(), '_cacache');
+      if (!roots.includes(candidate)) roots.push(candidate);
+    }
+  };
+  push(process.env.npm_config_cache);
+  push(process.env.NPM_CONFIG_CACHE);
+  try {
+    push(runCmd(['npm', 'config', 'get', 'cache'], repository));
+  } catch {}
+  if (localAppData) push(path.join(localAppData, 'npm-cache'));
+  if (process.env.APPDATA) push(path.join(process.env.APPDATA, 'npm-cache'));
+  return roots;
+})();
 const registryCache = path.join(cargoHome, 'registry/cache');
 const registrySource = path.join(cargoHome, 'registry/src');
 const gitCheckouts = path.join(cargoHome, 'git/checkouts');
@@ -88,8 +104,9 @@ function archiveLicenses(archive) {
 function integrityArchive(integrity) {
   requireValue(typeof integrity === 'string' && integrity.startsWith('sha512-'), 'npm-integrity-required');
   const digest = Buffer.from(integrity.slice('sha512-'.length), 'base64').toString('hex');
-  const archive = path.join(npmCache, 'content-v2/sha512', digest.slice(0, 2), digest.slice(2, 4), digest.slice(4));
-  requireValue(fs.existsSync(archive), 'npm-cache-archive-missing');
+  const relative = path.join('content-v2/sha512', digest.slice(0, 2), digest.slice(2, 4), digest.slice(4));
+  const archive = npmCacheCandidates.map(root => path.join(root, relative)).find(fs.existsSync);
+  requireValue(archive, 'npm-cache-archive-missing');
   const bytes = fs.readFileSync(archive);
   requireValue(crypto.createHash('sha512').update(bytes).digest('hex') === digest, 'npm-cache-integrity-mismatch');
   return archive;
