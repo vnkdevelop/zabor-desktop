@@ -4,7 +4,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
 
-const read = file => readFileSync(new URL('../' + file, import.meta.url), 'utf8');
+const read = file => readFileSync(new URL('../' + file, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 
 test('hybrid startup provisions only original Profile in a distinct fixed namespace without legacy import or another core', () => {
   const source = read('src-tauri/src/hybrid_startup.rs').split('#[cfg(test)]')[0];
