@@ -4,13 +4,9 @@ use zabor_native::profile::{Profile, ProfileError};
 
 pub use crate::account_bridge::Bridge;
 
-#[cfg(not(feature = "hybrid-standard"))]
-pub const PROFILE_NAMESPACE: &str = "zabor-desktop-hybrid-private";
-#[cfg(feature = "hybrid-standard")]
 pub const PROFILE_NAMESPACE: &str = "zabor-desktop-hybrid";
-pub const RUNTIME_KIND: &str = if cfg!(feature = "hybrid-standard") { "hybrid-native" } else { "private-native" };
+pub const RUNTIME_KIND: &str = "hybrid-native";
 pub const PRODUCTION_ENDPOINT: &str = "https://vnkboltik.ru:8080/zabor_v3";
-pub const RUNTIME_GATE: &str = "private-hybrid-runtime-adapters-pending: production-renderer, stream-capture-remote-control, desktop-tray, installed-lifecycle";
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,22 +44,18 @@ pub enum Error {
     ProfileUnavailable,
     WebviewLocked,
     WebviewUnavailable,
-    RuntimeAdaptersPending,
-    ClientAdmission,
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::Arguments => "private-hybrid-startup-arguments-rejected",
-            Self::Environment => "private-hybrid-profile-environment-unavailable",
-            Self::Endpoint => "private-hybrid-https-endpoint-required",
-            Self::ProfileLocked => "private-hybrid-profile-in-use",
-            Self::ProfileUnavailable => "private-hybrid-profile-unavailable",
-            Self::WebviewLocked => "private-hybrid-webview-in-use",
-            Self::WebviewUnavailable => "private-hybrid-webview-unavailable",
-            Self::RuntimeAdaptersPending => RUNTIME_GATE,
-            Self::ClientAdmission => "private-hybrid-protected-client-admission-required",
+            Self::Arguments => "hybrid-startup-arguments-rejected",
+            Self::Environment => "hybrid-profile-environment-unavailable",
+            Self::Endpoint => "hybrid-https-endpoint-required",
+            Self::ProfileLocked => "hybrid-profile-in-use",
+            Self::ProfileUnavailable => "hybrid-profile-unavailable",
+            Self::WebviewLocked => "hybrid-webview-in-use",
+            Self::WebviewUnavailable => "hybrid-webview-unavailable",
         })
     }
 }
@@ -77,28 +69,6 @@ impl Route {
             [argument] if argument == "--minimized" => Ok(Self::Minimized),
             [argument] if argument == "--help" => Ok(Self::Help),
             _ => Err(Error::Arguments),
-        }
-    }
-
-    #[cfg(windows)]
-    pub fn require_runtime(self, admission: Option<&crate::private_admission::Admission>) -> Result<(), Error> {
-        match self {
-            Self::Help => Ok(()),
-            Self::App | Self::Minimized => {
-                if !cfg!(feature = "neural-dsp") { return Err(Error::RuntimeAdaptersPending); }
-                let admission = admission.ok_or(Error::RuntimeAdaptersPending)?;
-                zabor_native::attestation::Attestation::from_private_local(admission.version())
-                    .map_err(|_| Error::ClientAdmission)?;
-                Ok(())
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    pub fn require_runtime(self) -> Result<(), Error> {
-        match self {
-            Self::Help => Ok(()),
-            Self::App | Self::Minimized => Err(Error::RuntimeAdaptersPending),
         }
     }
 }
@@ -123,15 +93,9 @@ pub(super) fn absolute_directory(path: &Path) -> bool {
 
 impl Configuration {
     pub fn version(&self) -> Result<String, Error> {
-        #[cfg(not(feature = "hybrid-standard"))]
-        let configuration = include_str!("../tauri.private.conf.json");
-        #[cfg(feature = "hybrid-standard")]
         let configuration = include_str!("../tauri.hybrid.conf.json");
         let value: serde_json::Value = serde_json::from_str(configuration).map_err(|_| Error::Environment)?;
         let version = value.get("version").and_then(|value| value.as_str()).ok_or(Error::Environment)?;
-        #[cfg(not(feature = "hybrid-standard"))]
-        zabor_native::private_update::InstalledState::new(version, 1, 0).map_err(|_| Error::Environment)?;
-        #[cfg(feature = "hybrid-standard")]
         if !zabor_native::release::hybrid_version(version) { return Err(Error::Environment); }
         Ok(version.into())
     }
@@ -242,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn private_routes_never_mix_fixture_profile_override_health_or_public_update_arguments() {
+    fn hybrid_routes_accept_only_supported_arguments() {
         assert_eq!(Route::parse(&[]), Ok(Route::App));
         assert_eq!(Route::parse(&args(&["--minimized"])), Ok(Route::Minimized));
         assert_eq!(Route::parse(&args(&["--help"])), Ok(Route::Help));
@@ -266,18 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn normal_and_minimized_private_routes_fail_before_configuration_or_profile_admission() {
-        for route in [Route::App, Route::Minimized] {
-            #[cfg(windows)]
-            assert_eq!(route.require_runtime(None), Err(Error::RuntimeAdaptersPending));
-            #[cfg(not(windows))]
-            assert_eq!(route.require_runtime(), Err(Error::RuntimeAdaptersPending));
-        }
-        #[cfg(windows)]
-        assert_eq!(Route::Help.require_runtime(None), Ok(()));
-        #[cfg(not(windows))]
-        assert_eq!(Route::Help.require_runtime(), Ok(()));
-        assert_eq!(Error::RuntimeAdaptersPending.to_string(), RUNTIME_GATE);
+    fn production_endpoint_is_valid_https() {
         assert_eq!(
             Configuration::validate_endpoint(PRODUCTION_ENDPOINT).unwrap(),
             PRODUCTION_ENDPOINT
@@ -337,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_private_native_and_webview_paths_remain_disjoint_without_opening_other_profiles() {
+    fn fixed_hybrid_native_and_webview_paths_remain_disjoint_without_opening_other_profiles() {
         let root = tempfile::tempdir().unwrap();
         let roaming = root.path().join("roaming");
         let local = root.path().join("local");

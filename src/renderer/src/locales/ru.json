@@ -128,9 +128,6 @@
       "hidePassword": "скрыть пароль"
     },
     "account": {
-      "editProfile": "профиль",
-      "copyLogin": "скопировать логин",
-      "loginCopied": "скопировано!",
       "security": "безопасность",
       "passwordLabel": "пароль",
       "passwordDesc": "обновите пароль для входа в аккаунт",
@@ -285,6 +282,7 @@
     "loginCheckOffline": "проверим доступность при продолжении",
     "switchToLogin": "войти",
     "accountNotFoundInline": "аккаунт с таким логином не найден",
+    "registerLink": "зарегистрироваться",
     "createWithLogin": "создать аккаунт «{{login}}»",
     "passwordsMismatch": "пароли не совпадают",
     "passwordsMatch": "пароли совпадают",

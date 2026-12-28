@@ -810,7 +810,7 @@ fn import_file(
     Ok(())
 }
 
-pub(super) fn check_path(path: &Path, missing: bool) -> Result<(), ImportError> {
+pub(crate) fn check_path(path: &Path, missing: bool) -> Result<(), ImportError> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {

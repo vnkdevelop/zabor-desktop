@@ -1,6 +1,6 @@
 import { inactiveSubscription, prototypeFacade, reportPrototypeError, reportDesktopError } from './prototype';
 import type { UpdateInfo, UpdateProgress, UpdateSnapshot } from '../global';
-import { PrivateUpdateClient } from './private-update-client';
+import { HybridUpdateClient } from './hybrid-update-client';
 
 export interface PlatformInfo {
   protocol: number;
@@ -162,9 +162,9 @@ export async function installPlatform(info: PlatformInfo, listenAccount?: (chang
     && (value.generation === null || Number.isInteger(value.generation) && (value.generation as number) >= 1 && (value.generation as number) <= 0xffffffff);
   if (info.desktop && !descriptor(info.desktop)) throw new Error('desktop-contract-invalid');
   const desktopEnabled = !!info.desktop;
-  const dynamicDesktop = desktopEnabled && ['private-native', 'hybrid-native'].includes(info.mode);
+  const dynamicDesktop = desktopEnabled && info.mode === 'hybrid-native';
   const standardUpdater = info.mode === 'hybrid-native';
-  const updater = ['private-native', 'hybrid-native'].includes(info.mode) ? new PrivateUpdateClient(invoke, standardUpdater ? 'standard_update_action' : 'private_update_action') : null;
+  const updater = standardUpdater ? new HybridUpdateClient(invoke, 'standard_update_action') : null;
   let desktop = info.desktop?.generation != null ? new DesktopClient(info.desktop.generation, invoke) : null;
   desktopHidden = false;
   nativeHidden = false;
@@ -181,7 +181,7 @@ export async function installPlatform(info: PlatformInfo, listenAccount?: (chang
   let previousUpdate: UpdateSnapshot | null = null;
   let unlistenUpdates: () => void = () => undefined;
   if (updater) {
-    unlistenUpdates = await window.__TAURI__.event.listen<UpdateSnapshot>(standardUpdater ? 'hybrid-standard-update-state' : 'hybrid-private-update-state', event => {
+    unlistenUpdates = await window.__TAURI__.event.listen<UpdateSnapshot>('hybrid-standard-update-state', event => {
       if (disposed) return;
       const state = event.payload;
       if (!state || !['idle', 'available', 'downloading', 'downloaded', 'installing', 'error'].includes(state.status)) return;
@@ -189,7 +189,7 @@ export async function installPlatform(info: PlatformInfo, listenAccount?: (chang
         for (const listener of updateAvailable) listener(state.updateInfo);
       }
       if (state.status === 'downloading' && state.progress) for (const listener of updateProgress) listener(state.progress);
-      if (state.status === 'downloaded' && previousUpdate?.status !== 'downloaded') for (const listener of updateDownloaded) listener({ filePath: 'private-native:staged-installer' });
+      if (state.status === 'downloaded' && previousUpdate?.status !== 'downloaded') for (const listener of updateDownloaded) listener({ filePath: 'hybrid-native:staged-installer' });
       if (state.status === 'installing' && previousUpdate?.status !== 'installing') for (const listener of updateInstalling) listener();
       if (state.status === 'error' && state.error && (previousUpdate?.status !== 'error' || previousUpdate.error !== state.error)) {
         for (const listener of updateErrors) listener(state.error);

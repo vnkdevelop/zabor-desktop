@@ -1,6 +1,6 @@
 # Условия использования сервиса ZABOR / ZABOR Terms of Service
 
-> Редакция от 25 декабря 2026 года. Предыдущая редакция — от 24 декабря 2026 года.
+> Редакция от 28 декабря 2026 года. Предыдущая редакция — от 25 декабря 2026 года.
 > Русская версия является основной и имеет преимущественную силу при расхождении с переводом.
 > The Russian version is authoritative; the English translation follows below.
 >
@@ -81,20 +81,11 @@
 
 ### 7. Данные пользователей
 
-Тестовая ZABOR Hybrid от 23 ноября использует обычный аккаунт и существующий серверный
-API без private-активации. Отдельные native/WebView-профили, DPAPI и сохранение данных
-при удалении описаны в PRIVACY.md. Это не разрешение обходить правила Сервиса и не
-автоматический переход со stable/Beta. Установщик при необходимости устанавливает
-Microsoft WebView2 через bootstrapper; требуется интернет. Полная функциональная
-приёмка остаётся незавершённой, публичная публикация сейчас не выполняется.
+Официальная сборка ZABOR 4.0.0 (`com.zabor.desktop`, гибридный стек Tauri + Rust) устанавливается для всех пользователей в `C:\Program Files\ZABOR\ZABOR.exe` и использует обычный аккаунт и существующий серверный API без private-активации. При обновлении с Electron 3.7.1 и предыдущих тестовых гибридных сборок установщик удаляет прежние бинарные установки, сохраняя локальные данные (если пользователь явно не снял флажок сохранения данных), а при первом запуске выполняется одноразовый перенос сессии, настроек и ключа чата из `%APPDATA%\zabor-desktop` (см. PRIVACY.md). Установщик при необходимости устанавливает Microsoft WebView2 через bootstrapper; требуется интернет.
 
 С 24 декабря 2026 года для офлайн-доставки сервер обрабатывает публичные ключи переписки, публичные одноразовые prekey и временные зашифрованные конверты `OfflineChatEnvelopes`; их состав и сроки описаны в разделах 3.3, 4, 6 и 9 [PRIVACY.md](PRIVACY.md). Конверт удаляется после подтверждения получателя и при смене UTC-эпохи; до подтверждения сервер видит его метаданные, но не открытый текст и не байты файлов. На устройстве история и файловый кэш организованы по UTC-эпохам `chat-YYYY-MM.sqlite3` и `chat-files/YYYY-MM/`; входящие изображения до 8 МиБ могут автоматически кэшироваться в `chat-files/YYYY-MM/` для предпросмотра (без сохранения во внешнюю папку до явного действия пользователя), а изображения из буфера обмена (Ctrl+V, до 16 МиБ) отправляются как обычные файлы. При переходе на новую эпоху предыдущие локальные файлы удаляются, а `trusted-keys.sqlite3` сохраняется. Пользователь по-прежнему не может рассчитывать на восстановление удалённого содержимого Оператором или на отмену уже скопированных собеседником данных.
 
-Обычный установщик Hybrid использует фиксированную папку `%LOCALAPPDATA%\Programs\ZABOR Hybrid`.
-Если прежняя установка зарегистрирована и всё ещё находится в другой папке, её
-нужно удалить штатным деинсталлятором перед новой установкой. Данные профиля описаны
-отдельно в [PRIVACY.md](PRIVACY.md). Для передачи файлов между Hybrid и Electron
-клиент Electron должен поддерживать подтверждения приёма в файловом канале WebRTC.
+Официальный установщик 4.0.0 использует фиксированную папку `%ProgramFiles%\ZABOR` (`C:\Program Files\ZABOR`), идентификатор `com.zabor.desktop` и автообновление через `ZABOR-Setup-<version>-x64.exe` и манифест `zabor-hybrid-manifest.json` с повышением прав. Установщик совместим с тихим обновлением Electron 3.7.1 (`/S --updated --keep-app-data --force-run`). Данные профиля описаны отдельно в [PRIVACY.md](PRIVACY.md). Для передачи файлов между Hybrid и Electron клиент Electron должен поддерживать подтверждения приёма в файловом канале WebRTC.
 
 Уточнение гибридной разработки от 17 ноября: account/persistent fixture подключает
 оригинальные React-действия к исходным Rust-модулям аккаунта, настроек, голосового
@@ -147,7 +138,7 @@ private NSIS или обновлением stable 3.7.1. Переполнени�
 
 ### 8. Шифрование и недоступность содержимого
 
-Порог переключения на SFU относится к активным зрителям трансляции в голосовом канале. При переходе допускается временная передача по обоим маршрутам до подтверждения первого видеокадра; при недоступности SFU используется P2P/TURN. Голос микрофонов (включая неупорядоченный канал данных `zabor-ultra-voice-v2` поверх DTLS/SCTP в режиме ULL) и поток для удалённого управления остаются на прямом маршруте (или через TURN при `relay_only`). Обычный выход из учётной записи прекращает связь и незавершённые передачи, но сохраняет локальную историю чата и файлы в пределах правил хранения раздела 7.
+Порог переключения на SFU относится к активным зрителям трансляции в голосовом канале. При переходе допускается временная передача по обоим маршрутам до подтверждения первого видеокадра; при недоступности SFU используется P2P/TURN. Голос микрофонов (включая неупорядоченный канал данных `zabor-ultra-voice-v2` поверх DTLS/SCTP и опциональный прямой зашифрованный UDP-маршрут `udp-adpcm-2ms` при выключенном `relay_only` в режиме ULL) и поток для удалённого управления остаются на прямом маршруте (или исключительно через TURN при `relay_only`). Обычный выход из учётной записи прекращает связь и незавершённые передачи, но сохраняет локальную историю чата и файлы в пределах правил хранения раздела 7.
 
 1. Обмен сообщениями защищён шифрованием: содержимое недоступно ни Оператору, ни третьим лицам, участвующим в передаче. Закрытые ключи формируются и хранятся **исключительно на устройствах пользователей**; Оператор не формирует, не получает и не хранит закрытые ключи шифрования переписки.
 2. Защита устроена по-разному в зависимости от маршрута: при прямом соединении между участниками применяется транспортное шифрование WebRTC, при передаче через сервер Оператора — прикладное шифрование AES-GCM с ключом, выведенным по ECDH. Различие и его последствия описаны в [CRYPTO-NOTICE.md](CRYPTO-NOTICE.md).
@@ -262,20 +253,11 @@ Responsibility for content transmitted through the Service rests with the user w
 
 ### 7. User data
 
-The ZABOR Hybrid test build of 23 November uses a normal account and the existing server
-API without private activation. Separate native/WebView profiles, DPAPI and uninstall
-data retention are described in PRIVACY.md. This permits neither bypassing Service rules
-nor an automatic stable/Beta transition. Setup installs Microsoft WebView2 through its
-bootstrapper when needed; internet access is required. Full functional acceptance remains
-pending and no public publication is being performed.
+The official ZABOR 4.0.0 build (`com.zabor.desktop`, hybrid Tauri + Rust stack) installs per-machine to `C:\Program Files\ZABOR\ZABOR.exe` and uses a normal account and the existing server API without private activation. When upgrading from Electron 3.7.1 and earlier hybrid test builds, the installer removes previous application binaries while preserving local data (unless the user explicitly unchecks data retention), and on first launch performs a one-shot migration of session, settings, and chat identity from `%APPDATA%\zabor-desktop` (see PRIVACY.md). Setup installs Microsoft WebView2 through its bootstrapper when needed; internet access is required.
 
 As of 24 December 2026, offline delivery causes the server to process public messaging keys, public one-time prekeys and temporary encrypted `OfflineChatEnvelopes`; their scope and retention are set out in sections 3.3, 4, 6 and 9 of [PRIVACY.md](PRIVACY.md). An envelope is removed after recipient acknowledgement and on a UTC epoch change; until acknowledgement the server sees metadata but neither plaintext nor file bytes. On the device, history and the file cache are organised by UTC epoch in `chat-YYYY-MM.sqlite3` and `chat-files/YYYY-MM/`; incoming images up to 8 MiB may be automatically cached in `chat-files/YYYY-MM/` for inline preview (without writing to an external folder until explicit user action), and images pasted via Ctrl+V (up to 16 MiB) are sent as ordinary files. On moving to a new epoch the previous local files are deleted while `trusted-keys.sqlite3` survives. The user still cannot expect the Operator to restore deleted content or revoke data already copied by a peer.
 
-The ordinary Hybrid installer uses a fixed `%LOCALAPPDATA%\Programs\ZABOR Hybrid` folder.
-If a registered earlier installation still exists elsewhere, use its normal uninstaller
-before running setup again. Profile data is described separately in [PRIVACY.md](PRIVACY.md).
-File transfers between Hybrid and Electron require Electron to support receive receipts
-on the WebRTC file channel.
+The official 4.0.0 installer uses the fixed `%ProgramFiles%\ZABOR` (`C:\Program Files\ZABOR`) folder, identifier `com.zabor.desktop`, and elevated auto-updates via `ZABOR-Setup-<version>-x64.exe` and `zabor-hybrid-manifest.json`. Setup accepts Electron 3.7.1 silent auto-update flags (`/S --updated --keep-app-data --force-run`). Profile data is described separately in [PRIVACY.md](PRIVACY.md). File transfers between Hybrid and Electron require Electron to support receive receipts on the WebRTC file channel.
 
 Hybrid-development clarification of 17 November: the account/persistent fixture connects
 original React actions to the original Rust account/preferences/voice-control/chat/file/
@@ -341,7 +323,7 @@ The client Rust beta changes only the stated local DSP calculations; .NET/Go ser
 
 ### 8. Encryption and unavailability of content
 
-The SFU threshold counts active viewers of a share in a voice channel. During a transition, both routes may remain active until reception of a first video frame is confirmed; P2P/TURN is used if SFU is unavailable. Microphone audio (including the unordered `zabor-ultra-voice-v2` DTLS/SCTP data channel in ULL mode) and the remote-control stream retain the direct route (or TURN under `relay_only`). Normal sign-out terminates communication and unfinished transfers but retains local chat history and files under the retention rules in section 7.
+The SFU threshold counts active viewers of a share in a voice channel. During a transition, both routes may remain active until reception of a first video frame is confirmed; P2P/TURN is used if SFU is unavailable. Microphone audio (including the unordered `zabor-ultra-voice-v2` DTLS/SCTP data channel and the optional direct encrypted UDP route `udp-adpcm-2ms` when `relay_only` is disabled in ULL mode) and the remote-control stream retain the direct route (or TURN exclusively under `relay_only`). Normal sign-out terminates communication and unfinished transfers but retains local chat history and files under the retention rules in section 7.
 
 1. Messaging is protected by encryption: the content is unavailable both to the Operator and to third parties involved in transmission. Private keys are generated and stored **exclusively on users' devices**; the Operator does not generate, receive or store private messaging encryption keys.
 2. Protection differs by route: on a direct connection between participants, WebRTC transport encryption applies; when traffic passes through the Operator's server, application-layer AES-GCM encryption with an ECDH-derived key applies. The difference and its consequences are described in [CRYPTO-NOTICE.md](CRYPTO-NOTICE.md).

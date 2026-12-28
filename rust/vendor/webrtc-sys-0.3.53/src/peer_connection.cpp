@@ -56,6 +56,7 @@ webrtc::PeerConnectionInterface::RTCConfiguration to_native_rtc_configuration(
           config.ice_transport_type);
 
   rtc_config.enable_sctp_snap = config.enable_sctp_snap;
+  rtc_config.set_dscp(true);
 
   return rtc_config;
 }

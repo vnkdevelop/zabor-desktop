@@ -155,8 +155,6 @@ pub struct VoiceSession {
     streams: StreamRoutes,
     #[cfg(windows)]
     remote: RemoteControl,
-    ull_tx_stop: Option<tokio_util::sync::CancellationToken>,
-    ull_tx_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl VoiceSession {
@@ -211,11 +209,16 @@ impl VoiceSession {
                 streams: StreamRoutes::default(),
                 #[cfg(windows)]
                 remote: RemoteControl::default(),
-                ull_tx_stop: None,
-                ull_tx_thread: None,
             },
             events,
         ))
+    }
+
+    pub fn set_udp_identity(
+        &mut self,
+        identity: Option<Arc<crate::media::direct_udp::DirectUdpIdentity>>,
+    ) {
+        self.engine.set_udp_identity(identity);
     }
 
     pub async fn join(
@@ -996,172 +999,17 @@ impl VoiceSession {
             let device = audio.device().ok_or(MediaError::Microphone)?;
             self.engine.attach_audio_source(device.source.clone())?;
             self.engine.attach_ull_mixer(device.mixer.clone());
+            self.controls.install_ull_tx_peers(Some((
+                self.engine.ull_tx_peers(),
+                self.engine.ull_tx_peers_rev(),
+            )));
             crate::files::set_ull_file_pacing(self.controls.ultra_low_latency());
+            self.controls
+                .voice_session_active
+                .store(true, Ordering::Release);
             self.controls
                 .ull_tx_active
                 .store(self.controls.ultra_low_latency(), Ordering::Release);
-            if self.ull_tx_thread.is_none() {
-                let (tx, mut rx) = rtrb::RingBuffer::<f32>::new(4800);
-                let stop = tokio_util::sync::CancellationToken::new();
-                let worker_stop = stop.clone();
-                let peers = self.engine.ull_tx_peers();
-                let controls = self.controls.clone();
-                let handle = std::thread::Builder::new()
-                    .name("zabor-ull-tx".into())
-                    .spawn(move || {
-                        #[cfg(windows)]
-                        let _mmcss = zabor_desktop_platform::mmcss::MmcssGuard::pro_audio();
-                        let Some(encoder) = crate::media::ultra_voice::OpusUllEncoder::new(72_000)
-                        else {
-                            return;
-                        };
-                        let mut accum = [0.0_f32; 480];
-                        let mut accum_len = 0usize;
-                        let mut encoded_buf = [0u8; 512];
-                        while !worker_stop.is_cancelled() {
-                            let active = controls.ultra_low_latency();
-                            controls.ull_tx_active.store(active, Ordering::Release);
-                            crate::files::set_ull_file_pacing(active);
-                            if !active {
-                                while rx.pop().is_ok() {}
-                                accum_len = 0;
-                                controls
-                                    .ull_tx_all_peers_ready
-                                    .store(false, Ordering::Release);
-                                controls.set_transport_mode(zabor_core::TransportMode::Rtp10ms);
-                                controls
-                                    .diagnostics_ull_tx_frame_samples
-                                    .store(0, Ordering::Release);
-                                controls
-                                    .diagnostics_ull_tx_queue_samples
-                                    .store(0, Ordering::Release);
-                                controls
-                                    .diagnostics_ull_tx_buffered_bytes
-                                    .store(0, Ordering::Release);
-                                std::thread::park_timeout(Duration::from_millis(10));
-                                continue;
-                            }
-                            let mut pushed = false;
-                            while accum_len < accum.len() {
-                                match rx.pop() {
-                                    Ok(sample) => {
-                                        accum[accum_len] = sample;
-                                        accum_len += 1;
-                                        pushed = true;
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                            let queued_samples = (accum_len + rx.slots()).min(u32::MAX as usize) as u32;
-                            controls
-                                .diagnostics_ull_tx_queue_samples
-                                .store(queued_samples, Ordering::Release);
-                            let snapshot: Vec<_> = match peers.lock() {
-                                Ok(mut list) => {
-                                    list.retain(|h| h.lifetime.is_alive());
-                                    list.clone()
-                                }
-                                Err(_) => Vec::new(),
-                            };
-                            let target_cadence = snapshot
-                                .iter()
-                                .map(|h| h.current_cadence())
-                                .max_by_key(|c| c.samples_48k())
-                                .unwrap_or(zabor_dsp::jitter::FrameCadence::Ms2_5);
-                            let target_frame = target_cadence.samples_48k();
-                            controls
-                                .diagnostics_ull_tx_frame_samples
-                                .store(target_frame as u32, Ordering::Release);
-                            if accum_len >= target_frame {
-                                let now = std::time::Instant::now();
-                                let epoch =
-                                    controls.capture_epoch.load(Ordering::Acquire) as u16;
-                                let mut mode = zabor_core::TransportMode::Rtp10ms;
-                                let mut max_buffered = 0u64;
-                                let mut encode_us = 0u32;
-                                let mut all_ready = !snapshot.is_empty();
-                                let encoded_len = if snapshot.is_empty() {
-                                    None
-                                } else {
-                                    let encode_started = std::time::Instant::now();
-                                    let len = encoder.encode(
-                                        &accum[..target_frame],
-                                        target_cadence,
-                                        &mut encoded_buf,
-                                    );
-                                    encode_us = encode_started
-                                        .elapsed()
-                                        .as_micros()
-                                        .min(u128::from(u32::MAX)) as u32;
-                                    len
-                                };
-                                for peer in &snapshot {
-                                    let outcome = match encoded_len {
-                                        Some(len) => peer.send_encoded(
-                                            target_cadence,
-                                            &encoded_buf[..len],
-                                            epoch,
-                                            now,
-                                        ),
-                                        None => crate::media::ultra_voice::UllSendOutcome {
-                                            decision: crate::media::ultra_voice::CadenceDecision::Drop,
-                                            buffered_bytes: 0,
-                                        },
-                                    };
-                                    max_buffered = max_buffered.max(outcome.buffered_bytes);
-                                    match outcome.decision {
-                                        crate::media::ultra_voice::CadenceDecision::Send(_) => {
-                                            controls
-                                                .diagnostics_ull_tx_packets_sent
-                                                .fetch_add(1, Ordering::Relaxed);
-                                            if let Ok(ctrl) = peer.cadence.lock() {
-                                                mode = ctrl.transport_mode();
-                                            }
-                                        }
-                                        crate::media::ultra_voice::CadenceDecision::Drop => {
-                                            all_ready = false;
-                                            controls
-                                                .diagnostics_ull_tx_packets_dropped
-                                                .fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        crate::media::ultra_voice::CadenceDecision::FallbackToRtp => {
-                                            all_ready = false;
-                                        }
-                                    }
-                                }
-                                controls
-                                    .ull_tx_all_peers_ready
-                                    .store(all_ready, Ordering::Release);
-                                controls
-                                    .diagnostics_ull_tx_buffered_bytes
-                                    .store(max_buffered, Ordering::Release);
-                                if encode_us > 0 {
-                                    controls
-                                        .diagnostics_ull_tx_encode_us
-                                        .store(encode_us, Ordering::Release);
-                                }
-                                controls.set_transport_mode(mode);
-                                let rem = accum_len - target_frame;
-                                accum.copy_within(target_frame..accum_len, 0);
-                                accum_len = rem;
-                            } else if !pushed {
-                                std::thread::park_timeout(Duration::from_millis(5));
-                            }
-                        }
-                        controls
-                            .ull_tx_all_peers_ready
-                            .store(false, Ordering::Release);
-                    })
-                    .ok();
-                if let Some(handle) = handle {
-                    let thread = handle.thread().clone();
-                    self.controls.install_ull_tx_producer(Some((tx, thread)));
-                    self.ull_tx_stop = Some(stop);
-                    self.ull_tx_thread = Some(handle);
-                } else {
-                    self.controls.install_ull_tx_producer(None);
-                }
-            }
             self.playback = Some(AudioPlayback::with_cleanup(
                 device.mixer.clone(),
                 self.audio_runtime.cleanup_tracker(),
@@ -1175,17 +1023,16 @@ impl VoiceSession {
 
     fn stop_audio(&mut self) {
         crate::files::set_ull_file_pacing(false);
+        self.controls
+            .voice_session_active
+            .store(false, Ordering::Release);
         self.controls.ull_tx_active.store(false, Ordering::Release);
         self.controls
             .ull_tx_all_peers_ready
             .store(false, Ordering::Release);
-        if let Some(stop) = self.ull_tx_stop.take() {
-            stop.cancel();
-        }
-        self.controls.install_ull_tx_producer(None);
-        if let Some(handle) = self.ull_tx_thread.take() {
-            let _ = handle.join();
-        }
+        self.controls.install_ull_tx_peers(None);
+        self.controls
+            .set_transport_mode(zabor_core::TransportMode::Rtp10ms);
         #[cfg(windows)]
         self.reset_remote_control();
         #[cfg(windows)]
@@ -1489,8 +1336,6 @@ mod tests {
             playback: None,
             streams: StreamRoutes::default(),
             remote: RemoteControl::default(),
-            ull_tx_stop: None,
-            ull_tx_thread: None,
         };
         session.stop_audio();
         drop(session);

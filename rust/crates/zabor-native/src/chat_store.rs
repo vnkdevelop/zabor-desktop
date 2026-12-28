@@ -238,6 +238,22 @@ impl ChatStore {
         Ok(value.filter(|jwk| !jwk.is_empty()))
     }
 
+    pub fn all_trusted_public_keys(&self, owner: &str) -> Result<Vec<(String, String)>, StoreError> {
+        self.ensure_trusted_public_key_column()?;
+        let connection = self.trusted.as_ref().unwrap_or(&self.connection);
+        let mut stmt = connection
+            .prepare("SELECT peer, public_jwk FROM trusted_keys WHERE owner=?1 AND public_jwk != ''")
+            .map_err(StoreError::database)?;
+        let rows = stmt
+            .query_map(params![owner], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(StoreError::database)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(StoreError::database)?);
+        }
+        Ok(out)
+    }
+
     pub fn accept_peer_bundle(&self, owner: &str, peer: &str, fingerprint: &str, public_jwk: &str) -> Result<bool, StoreError> {
         let fingerprint = normalize_trusted_fingerprint(fingerprint);
         self.ensure_trusted_public_key_column()?;

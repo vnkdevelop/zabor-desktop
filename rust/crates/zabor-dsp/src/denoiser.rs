@@ -96,9 +96,9 @@ impl RnnoiseV02 {
             strength.clamp(5.0, 30.0)
         };
         if atten_db >= 29.5 {
-            1.0
+            0.99
         } else {
-            (1.0 - 10.0_f32.powf(-atten_db / 20.0)).clamp(0.0, 1.0)
+            (1.0 - 10.0_f32.powf(-atten_db / 20.0)).clamp(0.0, 0.99)
         }
     }
 
@@ -199,11 +199,13 @@ pub struct CausalHqPipeline {
     agc_enabled: bool,
     in_fallback: bool,
     model_speech_rms: f64,
+    model_noise_rms: f64,
     model_peak_env: f64,
     model_speech_frames: u32,
     model_target_gain: f64,
     model_applied_gain: f64,
     model_gain_delay: [f32; 4],
+    model_analysis_delay: [[f32; FRAME_LEN]; 4],
     model_gain_idx: usize,
     model_in: [f32; FRAME_LEN],
     scratch: [f32; FRAME_LEN],
@@ -237,11 +239,13 @@ impl CausalHqPipeline {
             agc_enabled,
             in_fallback: false,
             model_speech_rms: 0.0,
+            model_noise_rms: 0.002,
             model_peak_env: 0.0,
             model_speech_frames: 0,
             model_target_gain: 1.0,
             model_applied_gain: 1.0,
             model_gain_delay: [1.0; 4],
+            model_analysis_delay: [[0.0; FRAME_LEN]; 4],
             model_gain_idx: 0,
             model_in: [0.0; FRAME_LEN],
             scratch: [0.0; FRAME_LEN],
@@ -312,11 +316,15 @@ impl CausalHqPipeline {
         self.crossfader.reset();
         self.in_fallback = false;
         self.model_speech_rms = 0.0;
+        self.model_noise_rms = 0.002;
         self.model_peak_env = 0.0;
         self.model_speech_frames = 0;
         self.model_target_gain = 1.0;
         self.model_applied_gain = 1.0;
         self.model_gain_delay = [1.0; 4];
+        for buf in &mut self.model_analysis_delay {
+            buf.fill(0.0);
+        }
         self.model_gain_idx = 0;
         self.model_in.fill(0.0);
         self.scratch.fill(0.0);
@@ -351,15 +359,15 @@ impl CausalHqPipeline {
             } else {
                 self.model_peak_env + 0.004 * (peak - self.model_peak_env)
             };
-            let learn_floor = (self.model_speech_rms * 0.35).max(MODEL_PREGAIN_MIN_SPEECH_RMS);
-            #[cfg(feature = "neural")]
-            let gate_allows_learn = self
-                .speech_gate
-                .as_ref()
-                .is_none_or(|g| g.is_speech_active() || self.model_speech_frames == 0);
-            #[cfg(not(feature = "neural"))]
-            let gate_allows_learn = true;
-            if gate_allows_learn && rms >= learn_floor {
+            if rms < self.model_noise_rms {
+                self.model_noise_rms += 0.15 * (rms.max(0.0003) - self.model_noise_rms);
+            } else if rms < self.model_noise_rms * 1.8 && rms < 0.02 {
+                self.model_noise_rms += 0.004 * (rms - self.model_noise_rms);
+            }
+            let learn_floor = (self.model_speech_rms * 0.35)
+                .max(self.model_noise_rms * 2.2)
+                .max(MODEL_PREGAIN_MIN_SPEECH_RMS);
+            if rms >= learn_floor {
                 if self.model_speech_frames == 0 {
                     self.model_speech_rms = rms;
                 } else {
@@ -399,8 +407,10 @@ impl CausalHqPipeline {
         };
         let write_idx = self.model_gain_idx;
         self.model_gain_delay[write_idx] = applied_gain;
+        self.model_analysis_delay[write_idx].copy_from_slice(&self.scratch);
         self.model_gain_idx = (write_idx + 1) % 4;
-        let out_gain = self.model_gain_delay[(write_idx + 4 - delay_frames) % 4].max(1.0);
+        let read_idx = (write_idx + 4 - delay_frames) % 4;
+        let out_gain = self.model_gain_delay[read_idx].max(1.0);
         let fell_back = match self.denoiser.process_frame(&self.model_in, output) {
             Ok(()) => {
                 if self.in_fallback {
@@ -432,7 +442,7 @@ impl CausalHqPipeline {
             if has_speech_gate {
                 #[cfg(feature = "neural")]
                 if let Some(gate) = &mut self.speech_gate {
-                    let _ = gate.process_frame(&self.scratch, output);
+                    let _ = gate.process_frame(&self.model_analysis_delay[read_idx], output);
                     if self.agc_enabled {
                         self.agc.process_block(output, gate.is_speech_active());
                     }

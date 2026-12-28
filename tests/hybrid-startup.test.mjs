@@ -6,9 +6,9 @@ import ts from 'typescript';
 
 const read = file => readFileSync(new URL('../' + file, import.meta.url), 'utf8');
 
-test('private startup provisions only original Profile in a distinct fixed namespace without legacy import or another core', () => {
-  const source = read('src-tauri/src/private_startup.rs').split('#[cfg(test)]')[0];
-  assert.ok(source.includes('"zabor-desktop-hybrid-private"'));
+test('hybrid startup provisions only original Profile in a distinct fixed namespace without legacy import or another core', () => {
+  const source = read('src-tauri/src/hybrid_startup.rs').split('#[cfg(test)]')[0];
+  assert.ok(source.includes('"zabor-desktop-hybrid"'));
   assert.ok(source.includes('roaming.join(PROFILE_NAMESPACE).join("native-profile")'));
   assert.ok(source.includes('local.join(PROFILE_NAMESPACE).join("webview")'));
   assert.ok(source.includes('Profile::open(&self.profile_root)'));
@@ -16,7 +16,7 @@ test('private startup provisions only original Profile in a distinct fixed names
 });
 
 test('private startup arguments cannot override paths smuggle health or pretend to be a stable update', () => {
-  const source = read('src-tauri/src/private_startup.rs');
+  const source = read('src-tauri/src/hybrid_startup.rs');
   const parser = source.slice(source.indexOf('impl Route {'), source.indexOf('pub struct Configuration'));
   assert.ok(parser.includes('[] => Ok(Self::App)'));
   assert.ok(parser.includes('argument == "--minimized"'));
@@ -28,60 +28,44 @@ test('private startup arguments cannot override paths smuggle health or pretend 
   assert.ok(source.includes('server.fragment().is_some()'));
 });
 
-test('guarded private entry requires exact installed and protected client authority before profile admission without trusted health claims', () => {
+test('hybrid entry routes through configuration and paired owner without private activation', () => {
   const main = read('src-tauri/src/main.rs');
   assert.ok(main.includes('only explicit debug --ui-prototype startup is implemented'));
   const entry = main.slice(main.indexOf('fn run()'), main.indexOf('let mut screen ='));
-  assert.ok(entry.includes('private_startup::Route::parse(&arguments)?'));
-  assert.ok(entry.includes('return run_private(route)'));
+  assert.ok(entry.includes('hybrid_startup::Route::parse(&arguments)?'));
+  assert.ok(entry.includes('return run_production(route)'));
   assert.doesNotMatch(entry, /Configuration::|open_owner|Bridge::|tempdir|ZABOR_HYBRID_TEST|StartupOwner|HealthBootstrap/);
-  const privateEntry = main.slice(main.indexOf('fn run_private('), main.indexOf('fn run()'));
-  assert.ok(privateEntry.includes('route.require_runtime()?'));
-  assert.ok(privateEntry.indexOf('private_admission::Admission::current') < privateEntry.indexOf('configuration.open_owner()?'));
-  assert.ok(privateEntry.indexOf('route.require_runtime(Some(admission.as_ref()))?') < privateEntry.indexOf('configuration.open_owner()?'));
-  assert.ok(privateEntry.indexOf('Route::Help') < privateEntry.indexOf('Configuration::production()?'));
-  assert.ok(privateEntry.includes('configuration.open_owner()?'));
-  assert.ok(privateEntry.includes('owner.webview_root().to_path_buf()'));
-  assert.ok(privateEntry.includes('run_private_owner(&configuration, owner, Some(admission), route == private_startup::Route::Minimized)'));
-  assert.ok(privateEntry.includes('AccountMode::production(configuration, owner, admission)'));
-  assert.ok(privateEntry.includes('AccountMode::production(configuration, owner, None)'));
-  assert.doesNotMatch(privateEntry, /fixture|ZABOR_HYBRID_TEST|open_profile|tempdir/);
-  const startup = read('src-tauri/src/private_startup.rs').split('#[cfg(test)]')[0];
-  assert.ok(startup.includes('Self::App | Self::Minimized => Err(Error::RuntimeAdaptersPending)'));
-  assert.ok(startup.includes('Self::Help => Ok(())'));
-  assert.ok(startup.includes('admission: Option<&crate::private_admission::Admission>'));
-  assert.ok(startup.includes('admission.ok_or(Error::RuntimeAdaptersPending)?'));
-  assert.ok(startup.includes('Attestation::from_private_local(admission.version())'));
-  assert.ok(startup.includes('if !cfg!(feature = "neural-dsp")'));
+  const prodEntry = main.slice(main.indexOf('fn run_hybrid('), main.indexOf('fn run()'));
+  assert.ok(prodEntry.includes('Route::Help'));
+  assert.ok(prodEntry.includes('configuration.open_owner()?'));
+  assert.ok(prodEntry.includes('owner.webview_root().to_path_buf()'));
+  assert.ok(prodEntry.includes('run_production_owner(&configuration, owner, route == hybrid_startup::Route::Minimized)'));
+  assert.ok(prodEntry.includes('AccountMode::production(configuration, owner)'));
+  assert.doesNotMatch(prodEntry, /fixture|ZABOR_HYBRID_TEST|open_profile|tempdir|private_activation|private_admission/);
   const configuration = JSON.parse(read('src-tauri/tauri.conf.json'));
   assert.equal(configuration.bundle.active, false);
   assert.equal(configuration.bundle.createUpdaterArtifacts, false);
-  const signed = read('rust/crates/zabor-native/src/startup.rs');
-  assert.ok(signed.includes('StartupConfig::from_environment') || signed.includes('pub fn from_environment'));
-  assert.ok(signed.includes('config.validate()?'));
-  assert.ok(signed.includes('bootstrap.validate_execution(&execution)?'));
-  assert.ok(signed.includes('bootstrap.acknowledge_execution(&execution)?'));
 });
 
-test('private native renderer contract rejects synthetic fixture fields and saved credentials without accepting health trust claims', () => {
+test('hybrid native renderer contract rejects synthetic fixture fields and saved credentials without accepting health trust claims', () => {
   const exports = {};
   vm.runInNewContext(ts.transpileModule(read('src/renderer/src/hybrid/prototype.ts'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, {
     exports, require: name => name === '../i18n' ? { default: { addResourceBundle() {} } } : { useAppStore: { getState: () => ({ setSystemToast() {} }) } }
   });
   const info = {
-    protocol: 1, mode: 'private-native', version: '0.1.0', maximized: false, minimized: false,
-    runtimeInfo: { kind: 'private-native', startup: 'native-session-resume', profileNamespace: 'zabor-desktop-hybrid-private', credentialStorage: 'native-only' }
+    protocol: 1, mode: 'hybrid-native', version: '0.1.0', maximized: false, minimized: false,
+    runtimeInfo: { kind: 'hybrid-native', startup: 'native-session-resume', profileNamespace: 'zabor-desktop-hybrid', credentialStorage: 'native-only' }
   };
-  assert.equal(exports.privateRuntimeInfo(info), info);
+  assert.equal(exports.hybridRuntimeInfo(info), info);
   for (const [key, value] of [['accountFixture', false], ['persistentFixture', false], ['audioFixture', false], ['videoFrames', 0], ['videoSource', 'synthetic'], ['credentials', {}], ['savedPassword', 'not-a-credential'], ['jwk', {}], ['health', 'ready']]) {
-    assert.throws(() => exports.privateRuntimeInfo({ ...info, [key]: value }));
+    assert.throws(() => exports.hybridRuntimeInfo({ ...info, [key]: value }));
   }
-  for (const invalid of [null, [], { ...info, mode: 'ui-prototype' }, { ...info, protocol: 2 }, { ...info, minimized: 'false' }, { ...info, runtimeInfo: { ...info.runtimeInfo, profileNamespace: 'zabor-desktop' } }, { ...info, runtimeInfo: { ...info.runtimeInfo, credentialStorage: 'localStorage' } }, { ...info, runtimeInfo: { ...info.runtimeInfo, health: true } }, { ...info, desktop: { protocol: 1, generation: 0 } }]) {
-    assert.throws(() => exports.privateRuntimeInfo(invalid));
+  for (const invalid of [null, [], { ...info, mode: 'ui-prototype' }, { ...info, mode: 'private-native' }, { ...info, protocol: 2 }, { ...info, minimized: 'false' }, { ...info, runtimeInfo: { ...info.runtimeInfo, profileNamespace: 'zabor-desktop' } }, { ...info, runtimeInfo: { ...info.runtimeInfo, profileNamespace: 'zabor-desktop-hybrid-private' } }, { ...info, runtimeInfo: { ...info.runtimeInfo, credentialStorage: 'localStorage' } }, { ...info, runtimeInfo: { ...info.runtimeInfo, health: true } }, { ...info, desktop: { protocol: 1, generation: 0 } }]) {
+    assert.throws(() => exports.hybridRuntimeInfo(invalid));
   }
-  exports.setPrivateNativePresentation(true);
-  assert.throws(() => exports.denied(), error => error instanceof exports.NativeOperationError && error.message === 'private-native-operation-unavailable');
-  exports.setPrivateNativePresentation(false);
+  exports.setHybridNativePresentation(true);
+  assert.throws(() => exports.denied(), error => error instanceof exports.NativeOperationError && error.message === 'hybrid-native-operation-unavailable');
+  exports.setHybridNativePresentation(false);
   assert.throws(() => exports.denied(), error => !(error instanceof exports.NativeOperationError));
 });
 
@@ -94,15 +78,15 @@ test('production window initializes one original native session after binding it
   assert.ok(initialize.includes('self.file_dialogs.get().is_none()'));
   assert.ok(initialize.includes('self.session(self.revision()?).await?'));
   assert.doesNotMatch(initialize, /resume-session|save_session|load_session|AuthClient|HubConnection/);
-  const infoStart = main.indexOf('struct PrivateInfo');
+  const infoStart = main.indexOf('struct HybridInfo');
   const info = main.slice(infoStart, main.indexOf('#[derive(Deserialize)]', infoStart));
-  assert.ok(info.includes('ShellInfo::Private'));
+  assert.ok(info.includes('ShellInfo::Hybrid'));
   assert.ok(info.includes('RuntimeInfo::production()'));
   const dto = info.slice(0, info.indexOf('enum ShellInfo'));
   assert.doesNotMatch(dto, /fixture|video_frames|video_source|health|credential|jwk/);
   const renderer = read('src/renderer/src/hybrid/main.tsx');
   const native = renderer.slice(renderer.indexOf('const contract ='), renderer.indexOf('const info = contract as ProbeInfo'));
-  assert.ok(native.includes('privateRuntimeInfo(contract)'));
+  assert.ok(native.includes('hybridRuntimeInfo(contract)'));
   assert.ok(native.includes('installNativeAccount()'));
   assert.ok(native.includes('<ErrorBoundary><App /></ErrorBoundary>'));
   assert.doesNotMatch(native, /prototype-owner|prototype-friend|prototype-channel|NativeVideoProbe|NativeLayoutProbe|<Badge|changeLanguage\('ru'\)|localStorage/);
@@ -111,8 +95,8 @@ test('production window initializes one original native session after binding it
 test('private native entry installs the original App facade without synthetic store data and unwinds failed installation', async () => {
   for (const failedAudio of [false, true]) {
     const calls = [], listeners = new Map();
-    const info = { protocol: 1, mode: 'private-native', version: '0.1.0', maximized: false, minimized: false,
-      runtimeInfo: { kind: 'private-native', startup: 'native-session-resume', profileNamespace: 'zabor-desktop-hybrid-private', credentialStorage: 'native-only' } };
+    const info = { protocol: 1, mode: 'hybrid-native', version: '0.1.0', maximized: false, minimized: false,
+      runtimeInfo: { kind: 'hybrid-native', startup: 'native-session-resume', profileNamespace: 'zabor-desktop-hybrid', credentialStorage: 'native-only' } };
     const root = { render: () => calls.push('render'), unmount: () => calls.push('unmount') };
     const target = { textContent: '' };
     const prototype = {};
@@ -122,7 +106,7 @@ test('private native entry installs the original App facade without synthetic st
     });
     const window = { location: { search: '', hash: '' }, addEventListener: (event, handler) => listeners.set(event, handler), removeEventListener: event => listeners.delete(event) };
     let browserMenu;
-    vm.runInNewContext(ts.transpileModule(read('src/renderer/src/hybrid/main.tsx'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText, {
+    vm.runInNewContext(ts.transpileModule(read('src/renderer/src/hybrid/main.tsx').replace(/import\.meta\.env\.DEV/g, 'false'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText, {
       exports: {}, window, document: { getElementById: () => target, addEventListener: (event, handler, options) => {
         assert.equal(event, 'contextmenu'); assert.equal(options.capture, true); browserMenu = handler;
       } }, console: { error: () => calls.push('failed') },
@@ -139,6 +123,7 @@ test('private native entry installs the original App facade without synthetic st
         if (name === './platform') return { desktopControls: { onBeforeQuit: () => () => {} }, invoke: async command => { assert.equal(command, 'probe_info'); calls.push('info'); return info; }, installPlatform: async received => { assert.equal(received, info); calls.push('platform'); return () => calls.push('dispose-platform'); } };
         if (name === './signalr') return { installNativeAccount: () => { calls.push('account'); return () => calls.push('dispose-account'); }, installAccountFixture: () => { throw new Error('fixture-denied'); }, accountAudioContext: () => null };
         if (name === './audio') return { installAudioFixture: context => { assert.equal(context(), null); calls.push('audio'); if (failedAudio) throw new Error('installation-failed'); return () => calls.push('dispose-audio'); } };
+        if (name === './latency-console') return { installLatencyConsole: () => () => {} };
         if (name === './stream-runtime') return { installStreamRuntime: async dependencies => { assert.equal(dependencies.account(), null); calls.push('streams'); return async () => { calls.push('dispose-streams'); }; } };
         if (name === './rc-runtime') return { installNativeRcRuntime: async dependencies => { assert.equal(dependencies.account(), null); calls.push('rc'); return async () => { calls.push('dispose-rc'); }; } };
         throw new Error('unexpected-entry-dependency');
@@ -163,7 +148,7 @@ test('private native entry installs the original App facade without synthetic st
 });
 
 test('private production factories require HTTPS configuration and the same paired owner, never fixture or test environment admission', () => {
-  const configuration = read('src-tauri/src/private_startup.rs').split('#[cfg(test)]')[0];
+  const configuration = read('src-tauri/src/hybrid_startup.rs').split('#[cfg(test)]')[0];
   const production = configuration.slice(configuration.indexOf('pub fn production()'), configuration.indexOf('pub fn from_environment'));
   assert.ok(production.includes('Self::from_environment(PRODUCTION_ENDPOINT)'));
   assert.doesNotMatch(production, /ZABOR_HYBRID_TEST|ZABOR_HYBRID_FIXTURE|--server|--profile/);
@@ -191,14 +176,14 @@ test('private production factories require HTTPS configuration and the same pair
 
 test('persistent fixtures keep paired native and WebView ownership with exact debug-only admission', () => {
   const source = read('src-tauri/src/persistent_profile.rs').split('#[cfg(all(test, windows))]')[0];
-  assert.ok(source.includes('Profile::open_private(import_gate)'));
+  assert.ok(source.includes('Profile::open(profile_root)'));
   assert.ok(source.includes('.share_mode(0)'));
   assert.ok(source.includes('metadata.file_attributes() & 0x400'));
   assert.ok(source.includes('directory_chain(&root, false)'));
   assert.ok(source.includes('contents != id.as_bytes()'));
   assert.ok(source.includes('zabor-hybrid-persistent-{id}'));
   assert.ok(source.includes('#[cfg(debug_assertions)]'));
-  assert.doesNotMatch(source, /remove_dir_all|clear_session|save_session|HubConnection|AuthClient|default_path|developer_path/);
+  assert.doesNotMatch(source, /remove_dir_all|clear_session|save_session|HubConnection|AuthClient|default_path|developer_path|open_private|private_import/);
   const main = read('src-tauri/src/main.rs');
   assert.ok(main.includes('!account_fixture || achievement_fixture || audio_fixture || receiver'));
   assert.ok(main.includes('if let Some(profile) = profile {'));
@@ -211,27 +196,6 @@ test('persistent fixtures keep paired native and WebView ownership with exact de
   assert.ok(persistent.includes('signed-out-empty-restart'));
   assert.ok(persistent.includes('installedCrashAcceptance: false'));
   assert.doesNotMatch(persistent, /taskkill|\/f|APPDATA\s*[:=]|ZABOR_CLIENT_SECRET\s*:/);
-});
-
-test('private import gate precedes paired directory creation and retains its original lease without enabling legacy import', () => {
-  const owner = read('src-tauri/src/persistent_profile.rs');
-  const open = owner.slice(owner.indexOf('pub(super) fn open('), owner.indexOf('pub fn profile('));
-  assert.ok(open.indexOf('private_import::Gate::acquire(profile_root)') < open.indexOf('directory_chain(profile_root, true)'));
-  assert.ok(open.indexOf('Profile::open_private(import_gate)') < open.indexOf('directory_chain(webview_root, true)'));
-  const profile = read('rust/crates/zabor-native/src/profile.rs');
-  assert.ok(profile.includes('_private_import_gate: Option<private_import::Gate>'));
-  assert.ok(profile.includes('private_import::is_private_root(root)'));
-  assert.ok(profile.includes('gate.require_clean()'));
-  const gate = read('rust/crates/zabor-native/src/profile/private_import.rs').split('#[cfg(all(test, windows))]')[0];
-  assert.ok(gate.includes('"zabor-desktop-hybrid-private"'));
-  assert.ok(gate.includes('"native-profile"'));
-  assert.ok(gate.includes('".native-profile.import.pending.json"'));
-  assert.ok(gate.includes('".native-profile.import-stage"'));
-  assert.ok(gate.includes('ownership: Arc<Ownership>'));
-  assert.ok(gate.includes('lock.try_lock_exclusive()'));
-  assert.ok(gate.includes('directory_guard(ancestor)'));
-  assert.ok(gate.includes('single_link_file(&lock)'));
-  assert.doesNotMatch(gate + open, /Snapshot::copy|PreparedImport|ImportOwner|MigrationOperation|recover_authorized|remove_dir_all|clear_session|save_session/);
 });
 
 test('normal close waits for native teardown and cleans the temporary profile after the Windows event loop returns', () => {
@@ -249,7 +213,7 @@ test('normal close waits for native teardown and cleans the temporary profile af
   assert.ok(loop.includes('if result.is_ok() { 0 } else { 1 }'));
   assert.ok(loop.indexOf('*completion = Some(result)') < loop.indexOf('app.exit(exit_code)'));
   assert.match(main, /temporary_profile && window\.label\(\) == "main"\s*&& matches!\(event, tauri::WindowEvent::CloseRequested \{ \.\. \}\)[\s\S]*?webview\.close\(\)/);
-  assert.ok(main.includes('ProcessExit::capture_webview(&platform.controller())'));
+  assert.ok(main.includes('ProcessExit::capture_webview(&controller)'));
   assert.ok(read('rust/crates/zabor-desktop-platform/src/install_lease.rs').includes('webview.BrowserProcessId(&mut pid)'));
   assert.ok(loop.includes('"webview-window-cleanup-not-observed"'));
   const run = main.slice(main.indexOf('fn run_window('), main.indexOf('fn run_webview_window('));

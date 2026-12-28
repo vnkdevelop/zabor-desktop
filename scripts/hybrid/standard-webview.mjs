@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { noReparseChain, sha256 } from './private-package.mjs';
+import { noReparseChain, sha256 } from './hybrid-package.mjs';
 
 export const bootstrapper = Object.freeze({
   url: 'https://go.microsoft.com/fwlink/p/?LinkId=2124703',

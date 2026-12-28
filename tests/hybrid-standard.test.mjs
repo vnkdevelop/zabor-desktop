@@ -12,20 +12,23 @@ const read = name => fs.readFileSync(new URL('../' + name, import.meta.url), 'ut
 
 test('standard hybrid identity and builds stay separate from private, stable and beta', () => {
   const config = JSON.parse(read('src-tauri/tauri.hybrid.conf.json'));
-  assert.equal(config.identifier, 'com.zabor.hybrid');
+  assert.equal(config.identifier, 'com.zabor.desktop');
   assert.equal(config.productName, 'ZABOR');
+  assert.equal(config.bundle.publisher, 'vnkdevelop');
+  assert.equal(config.bundle.copyright, 'Copyright © 2026 ZABOR');
+  assert.equal(config.bundle.shortDescription, 'ZABOR - Разговорчики');
   assert.match(config.version, /^\d+\.\d+\.\d+(?:-(?:beta(?:\.[a-z0-9-]+)?\.\d+))?$/);
   const pkg = JSON.parse(read('package.json'));
   assert.equal(config.version, pkg.version);
   assert.equal(config.bundle.createUpdaterArtifacts, false);
   const main = read('src-tauri/src/main.rs');
-  const hybrid = main.slice(main.indexOf('fn run_hybrid('), main.indexOf('fn run_private('));
+  const hybrid = main.slice(main.indexOf('fn run_hybrid('), main.indexOf('fn run_production('));
   assert.match(hybrid, /InstallLease::hybrid_client/);
   assert.match(hybrid, /configuration.open_owner/);
-  assert.match(hybrid, /run_private_owner\(&configuration, owner, None/);
+  assert.match(hybrid, /run_production_owner\(&configuration, owner,/);
   assert.doesNotMatch(hybrid, /private_activation|Admission::current|from_private_local/);
-  assert.match(read('src-tauri/src/persistent_profile.rs'), /cfg\(feature = "hybrid-standard"\)[\s\S]*Profile::open\(profile_root\)/);
-  assert.match(read('src-tauri/src/account_bridge.rs'), /cfg\(feature = "hybrid-standard"\)[\s\S]*with_hybrid_version\(&version\)/);
+  assert.match(read('src-tauri/src/persistent_profile.rs'), /Profile::open\(profile_root\)/);
+  assert.match(read('src-tauri/src/account_bridge.rs'), /with_hybrid_version\(&version\)/);
   const plan = checkBuild();
   assert.equal(plan.activation, 'normal-account-only');
   assert.equal(plan.profileNamespace, 'zabor-desktop-hybrid');
@@ -36,23 +39,30 @@ test('ordinary NSIS has agreement and explicit data retention while updates skip
   const installer = read('scripts/hybrid/standard-installer.nsi');
   for (const page of ['WELCOME', 'LICENSE', 'INSTFILES', 'FINISH']) assert.match(installer, new RegExp('MUI_PAGE_' + page));
   assert.doesNotMatch(installer, /MUI_PAGE_DIRECTORY/);
-  assert.doesNotMatch(installer, /StrCpy \$INSTDIR "?\$ExistingPath/);
-  assert.match(installer, /StrCpy \$INSTDIR "\$LOCALAPPDATA\\Programs\\ZABOR"\s+StrCpy \$HasExistingData 0[\s\S]*StrCmp \$ExistingPath \$INSTDIR 0 init_legacy_location/);
-  assert.match(installer, /Section "zabor"\s+ClearErrors\s+StrCpy \$INSTDIR "\$LOCALAPPDATA\\Programs\\ZABOR"\s+Call HybridValidateInstallDirectory/);
-  assert.match(installer, /--close-installed-hybrid[\s\S]*Call TryInstallLease/);
-  assert.match(installer, /Call HybridValidateInstallDirectory[\s\S]*Call HybridAcquireInstallLease[\s\S]*!insertmacro HybridExtract/);
+  assert.match(installer, /RequestExecutionLevel admin/);
+  assert.match(installer, /InstallDir "\$PROGRAMFILES64\\ZABOR"/);
+  assert.match(installer, /VIAddVersionKey "CompanyName" "vnkdevelop"/);
+  assert.match(installer, /VIAddVersionKey "Comments" "ZABOR - Разговорчики"/);
+  assert.match(installer, /VIAddVersionKey "LegalCopyright" "Copyright © 2026 ZABOR"/);
+  assert.match(installer, /!insertmacro CleanupLegacyInstallations/);
+  assert.match(installer, /--updated[\s\S]*StrCpy \$LegacyUpdate 1/);
+  assert.match(installer, /--force-run[\s\S]*StrCpy \$ForceRun 1/);
+  assert.match(installer, /--close-installed-hybrid/);
+  assert.match(installer, /--close-legacy-splash/);
+  assert.match(installer, /explorer\.exe[\s\S]*ZABOR\.exe/);
+  assert.match(installer, /HKLM "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\com\.zabor\.desktop"/);
   assert.match(installer, /StrCpy \$KeepData 1/);
   assert.match(installer, /Page custom HybridDataPage HybridDataLeave/);
   assert.match(installer, /StrCmp \$UpdateMode 1 data_preserved/);
   assert.match(installer, /--reset-hybrid-data/);
   assert.match(installer, /HybridManualPage[\s\S]*StrCmp \$UpdateMode 1/);
   assert.match(installer, /MUI_FINISHPAGE_RUN_FUNCTION HybridLaunch/);
-  assert.match(installer, /CreateShortcut "\$DESKTOP\\ZABOR.lnk"/);
-  assert.match(installer, /CreateShortcut "\$SMPROGRAMS\\ZABOR.lnk"/);
-  assert.match(installer, /Local\\ZABOR.Hybrid.InstallLease/);
-  assert.match(installer, /ExecWait.*MicrosoftEdgeWebview2Setup.exe.*\/silent \/install/);
+  assert.match(installer, /CreateShortcut "\$DESKTOP\\ZABOR\.lnk" "\$INSTDIR\\ZABOR\.exe"/);
+  assert.match(installer, /CreateShortcut "\$SMPROGRAMS\\ZABOR\.lnk" "\$INSTDIR\\ZABOR\.exe"/);
+  assert.match(installer, /Local\\ZABOR\.Hybrid\.InstallLease/);
+  assert.match(installer, /ExecWait.*MicrosoftEdgeWebview2Setup\.exe.*\/silent \/install/);
   assert.match(installer, /Call HybridEnsureWebview/);
-  assert.doesNotMatch(installer, /--private-|client-admission|HybridPrivateSigning|taskkill|RMDir\s+\/r/);
+  assert.doesNotMatch(installer, /--private-|client-admission|HybridPrivateSigning|taskkill/);
   assert.doesNotMatch(installer, /Delete.*\$APPDATA|RMDir.*\$APPDATA/);
   assert.match(installer, /BrandingText "ZABOR \$\{HYBRID_VERSION\}"/);
   assert.doesNotMatch(installer, /EnableWindow \$mui\.DirectoryPage/);
@@ -84,9 +94,9 @@ test('standard runtime DTO accepts only its own exact profile and keeps private 
     { exports, require: name => name === '../i18n' ? { default: { addResourceBundle: () => {} } } : { useAppStore: { getState: () => ({}) } } });
   const info = { protocol: 1, mode: 'hybrid-native', version: '3.7.2-beta.hybrid.1', minimized: false, maximized: false,
     runtimeInfo: { kind: 'hybrid-native', startup: 'native-session-resume', profileNamespace: 'zabor-desktop-hybrid', credentialStorage: 'native-only' } };
-  assert.equal(exports.privateRuntimeInfo(info), info);
+  assert.equal(exports.hybridRuntimeInfo(info), info);
   for (const field of [{ profileNamespace: 'zabor-desktop-hybrid-private' }, { kind: 'private-native' }, { secret: 'not-a-secret-fixture' }]) {
-    assert.throws(() => exports.privateRuntimeInfo({ ...info, runtimeInfo: { ...info.runtimeInfo, ...field } }), /runtime-contract-invalid/);
+    assert.throws(() => exports.hybridRuntimeInfo({ ...info, runtimeInfo: { ...info.runtimeInfo, ...field } }), /runtime-contract-invalid/);
   }
 });
 

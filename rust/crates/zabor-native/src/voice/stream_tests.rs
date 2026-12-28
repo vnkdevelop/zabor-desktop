@@ -152,8 +152,6 @@ pub(super) fn session() -> VoiceSession {
         playback: None,
         streams: StreamRoutes::default(),
         remote: RemoteControl::default(),
-        ull_tx_stop: None,
-        ull_tx_thread: None,
     }
 }
 

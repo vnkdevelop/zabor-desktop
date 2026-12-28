@@ -136,6 +136,8 @@ pub struct AudioFormatSpec {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TransportMode {
+    DataChannelAdpcm2ms,
+    UdpAdpcm2ms,
     DataChannel2_5ms,
     DataChannel5ms,
     DataChannel10ms,
@@ -146,6 +148,8 @@ pub enum TransportMode {
 impl TransportMode {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::DataChannelAdpcm2ms => "dc-adpcm-2ms",
+            Self::UdpAdpcm2ms => "udp-adpcm-2ms",
             Self::DataChannel2_5ms => "dc-2.5ms",
             Self::DataChannel5ms => "dc-5ms",
             Self::DataChannel10ms => "dc-10ms",
@@ -166,6 +170,7 @@ pub struct AudioPipelineDiagnostics {
     pub ull_rx_active: bool,
     pub capture_category: &'static str,
     pub capture_period_ms: f32,
+    pub capture_min_period_ms: f32,
     pub capture_quantum_ms: f32,
     pub capture_sample_rate: u32,
     pub capture_resampling: bool,
@@ -188,7 +193,11 @@ pub struct AudioPipelineDiagnostics {
     pub ull_tx_packets_dropped: u64,
     pub ull_rx_packets: u64,
     pub ull_rx_plc_frames: u64,
+    pub ull_rx_fec_recovered: u64,
     pub ull_rx_decode_us: u32,
+    pub ull_p2p_rtt_ms: f32,
+    pub ull_p2p_jitter_ms: f32,
+    pub ull_route_kind: &'static str,
     pub peer_loss_pct: u8,
     pub local_rx_loss_pct: u8,
     pub jitter_target_ms: f32,
@@ -197,7 +206,9 @@ pub struct AudioPipelineDiagnostics {
     pub active_voice_lanes: u32,
     pub render_category: &'static str,
     pub wasapi_period_ms: f32,
+    pub render_min_period_ms: f32,
     pub render_padding_ms: f32,
+    pub render_late_write_ms: f32,
     pub render_delay_ms: u32,
     pub render_sample_rate: u32,
     pub render_resampling: bool,

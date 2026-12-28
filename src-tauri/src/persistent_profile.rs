@@ -1,6 +1,6 @@
 #[cfg(any(debug_assertions, test))]
-use crate::private_startup::PROFILE_NAMESPACE;
-use crate::private_startup::{absolute_directory, Error};
+use crate::hybrid_startup::PROFILE_NAMESPACE;
+use crate::hybrid_startup::{absolute_directory, Error};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -100,47 +100,13 @@ impl Ownership {
         {
             return Err(Error::Environment);
         }
-        #[cfg(not(feature = "hybrid-standard"))]
-        let import_gate = zabor_native::profile::private_import::Gate::acquire(profile_root)
-            .map_err(|error| match error {
-                zabor_native::profile::import::ImportError::Locked => Error::ProfileLocked,
-                _ => Error::ProfileUnavailable,
-            })?;
         let mut directories = directory_chain(profile_root, true)?;
-        #[cfg(not(feature = "hybrid-standard"))]
-        let profile = Profile::open_private(import_gate)
-            .map(Arc::new)
-            .map_err(|error| match error {
-                ProfileError::Locked => Error::ProfileLocked,
-                ProfileError::Storage | ProfileError::Secret => Error::ProfileUnavailable,
-            })?;
-        #[cfg(feature = "hybrid-standard")]
         let profile = Profile::open(profile_root)
             .map(Arc::new)
             .map_err(|error| match error {
                 ProfileError::Locked => Error::ProfileLocked,
                 ProfileError::Storage | ProfileError::Secret => Error::ProfileUnavailable,
             })?;
-        directories.extend(directory_chain(webview_root, true)?);
-        let (webview_root, lock) = webview_lock(webview_root)?;
-        Ok(Self {
-            profile,
-            webview_root,
-            _webview_lock: lock,
-            _directories: directories,
-        })
-    }
-
-    #[cfg(windows)]
-    pub(super) fn adopt(profile: Arc<Profile>, webview_root: &Path) -> Result<Self, Error> {
-        let profile_root = profile.root().to_path_buf();
-        if !absolute_directory(webview_root)
-            || profile_root.starts_with(webview_root)
-            || webview_root.starts_with(&profile_root)
-        {
-            return Err(Error::Environment);
-        }
-        let mut directories = directory_chain(&profile_root, false)?;
         directories.extend(directory_chain(webview_root, true)?);
         let (webview_root, lock) = webview_lock(webview_root)?;
         Ok(Self {
@@ -159,7 +125,7 @@ impl Ownership {
         &self.webview_root
     }
 
-    pub(super) fn matches(&self, configuration: &crate::private_startup::Configuration) -> bool {
+    pub(super) fn matches(&self, configuration: &crate::hybrid_startup::Configuration) -> bool {
         directory_chain(configuration.profile_root(), false).is_ok()
             && directory_chain(configuration.webview_root(), false).is_ok()
             && configuration

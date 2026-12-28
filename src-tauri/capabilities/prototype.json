@@ -30,7 +30,6 @@
     "allow-desktop-state",
     "allow-desktop-action",
     "allow-desktop-window-close",
-    "allow-private-update-action",
     "allow-standard-update-action",
     "allow-export-diagnostic-buffer",
     "allow-record-frontend-diagnostic",

@@ -1,7 +1,17 @@
+import fs from 'node:fs';
 import path from 'node:path';
 
-export function prototypeBuild(root, { nativeVideo = true, privateFrontend = false, nativeStreamOnly = privateFrontend } = {}) {
-  const renderer = path.join(root, 'src/renderer/src');
+function canonicalPath(value) {
+  try {
+    return fs.realpathSync.native(value);
+  } catch {
+    return path.resolve(value);
+  }
+}
+
+export function prototypeBuild(root, { nativeVideo = true, productionFrontend = false, nativeStreamOnly = productionFrontend } = {}) {
+  const canonicalRoot = canonicalPath(root);
+  const renderer = path.join(canonicalRoot, 'src/renderer/src');
   const normKey = value => process.platform === 'win32' ? path.normalize(value).toLowerCase() : path.normalize(value);
   const blocked = new Map([
     ['services/signalr', 'hybrid/signalr.ts'],
@@ -9,7 +19,7 @@ export function prototypeBuild(root, { nativeVideo = true, privateFrontend = fal
     ['services/chatPeer', 'hybrid/chatPeer.ts'],
     ['chat/chatDb', 'hybrid/chatDb.ts'],
     ['store/useChatStore', 'hybrid/chat-store.ts']
-  ].map(([original, replacement]) => [normKey(path.join(renderer, original)), path.join(renderer, replacement).replaceAll('\\', '/')]));
+  ].map(([original, replacement]) => [normKey(path.join(renderer, original)), canonicalPath(path.join(renderer, replacement)).replaceAll('\\', '/')]));
   const replacements = [
     ["import { signalRService, type AudioSettingsPayload } from './services/signalr';", "import { signalRService, type AudioSettingsPayload } from './services/signalr';\nimport { isNativeAccount, hasNativeStartup, startNativeStartup, presentNativeAchievements, flushNativeAudioSettings } from './hybrid/signalr';"],
     ['const [isAuth, setIsAuth] = useState(false);', "const [isAuth, setIsAuth] = useState(['workspace', 'video-layout'].includes(new URLSearchParams(window.location.search).get('screen') ?? ''));"],
@@ -70,17 +80,17 @@ export function prototypeBuild(root, { nativeVideo = true, privateFrontend = fal
     transform(source, id) {
       const target = normKey(id.split('?')[0]);
       const match = rel => target === normKey(path.join(renderer, rel));
-      if (privateFrontend && match('hybrid/prototype.ts')) {
+      if (productionFrontend && match('hybrid/prototype.ts')) {
         const result = replaceBounded(source.replace(/\r\n/g, '\n'), 'const messages = {', '\nexport class PrototypeOperationError', 'export class PrototypeOperationError');
         return { code: result, map: null };
       }
-      if (privateFrontend && match('hybrid/platform.ts')) {
+      if (productionFrontend && match('hybrid/platform.ts')) {
         return { code: replaceBounded(source, '  window.windowControls = prototypeFacade<', '  const onPointer = (event: PointerEvent) => {', '  const onPointer = (event: PointerEvent) => {'), map: null };
       }
       if (nativeStreamOnly && ['components/Layout/TitleBar.tsx', 'components/Modals/UpdateModal.tsx'].some(match)) {
         return { code: desktopAdapter(source, '../../hybrid/platform'), map: null };
       }
-      if (privateFrontend && match('hybrid/main.tsx')) {
+      if (productionFrontend && match('hybrid/main.tsx')) {
         let result = source.replace(/\r\n/g, '\n');
         for (const line of [
           "import { useTranslation } from 'react-i18next';\n",
@@ -92,9 +102,9 @@ export function prototypeBuild(root, { nativeVideo = true, privateFrontend = fal
         result = replaceOnce(result, "import { desktopControls, installPlatform, invoke, isWindowHidden, subscribeWindowVisibility, type ProbeInfo } from './platform';", "import { desktopControls, installPlatform, invoke, isWindowHidden, subscribeWindowVisibility } from './platform';");
         result = replaceOnce(result, "import { installAccountFixture, installNativeAccount, isAccountFixture, accountAudioContext, subscribeNativeStreams, signalRService, getNativeRelayOnly, setNativeRelayOnly } from './signalr';", "import { installNativeAccount, accountAudioContext, subscribeNativeStreams, signalRService, getNativeRelayOnly, setNativeRelayOnly } from './signalr';");
         result = replaceBounded(result, 'function Badge() {', '\nfunction installNativeStreamConnection()', 'function installNativeStreamConnection()');
-        result = replaceOnce(result, "  if (contract && typeof contract === 'object' && 'mode' in contract && (contract.mode === 'private-native' || contract.mode === 'hybrid-native')) {", '  {');
+        result = replaceOnce(result, "  if (contract && typeof contract === 'object' && 'mode' in contract && contract.mode === 'hybrid-native') {", '  {');
         result = replaceBounded(result, '  const info = contract as ProbeInfo;', '\n}\n\nvoid start()', '}\n\nvoid start()');
-        if (/NativeVideoProbe|NativeLayoutProbe|installAccountFixture|prototype-owner|prototype-friend|prototype-channel|URLSearchParams|<Badge/.test(result)) throw new Error('Private renderer retained a fixture route');
+        if (/NativeVideoProbe|NativeLayoutProbe|installAccountFixture|prototype-owner|prototype-friend|prototype-channel|URLSearchParams|<Badge/.test(result)) throw new Error('Production renderer retained a fixture route');
         return { code: result, map: null };
       }
       if (!['App.tsx', 'i18n.ts', 'achievements.ts', 'components/Stream/StreamCard.tsx', 'components/Stream/StreamPicker.tsx', 'components/Settings/MicTestPanel.tsx', 'components/Chat/ChatPanel.tsx'].some(match)) return null;
@@ -111,7 +121,7 @@ export function prototypeBuild(root, { nativeVideo = true, privateFrontend = fal
         result = replaceOnce(result, result.slice(start, end), 'const hiddenAchievementsCache = { get: getNativeHiddenAchievement };\nexport const registerHiddenAchievementI18n = (_def: HiddenAchievementPayload) => undefined;\nexport const registerHiddenAchievement = (_def: HiddenAchievementPayload, _persist = true) => { throw new Error("native-achievements-storage-only"); };\nexport const initHiddenAchievementsCache = () => undefined;\n\n');
       } else if (match('App.tsx')) {
         for (const [before, after] of replacements) result = replaceOnce(result, before, after);
-        if (privateFrontend) result = replaceOnce(result, "const [isAuth, setIsAuth] = useState(['workspace', 'video-layout'].includes(new URLSearchParams(window.location.search).get('screen') ?? ''));", 'const [isAuth, setIsAuth] = useState(false);');
+        if (productionFrontend) result = replaceOnce(result, "const [isAuth, setIsAuth] = useState(['workspace', 'video-layout'].includes(new URLSearchParams(window.location.search).get('screen') ?? ''));", 'const [isAuth, setIsAuth] = useState(false);');
         result = replaceOnce(result, "import { isNativeAccount, hasNativeStartup, startNativeStartup, presentNativeAchievements, flushNativeAudioSettings } from './hybrid/signalr';", "import { isNativeAccount, hasNativeStartup, startNativeStartup, presentNativeAchievements, flushNativeAudioSettings } from './hybrid/signalr';\nimport { useNativeRelayPrivacy } from './hybrid/privacy-presentation';\nimport { useNativeAudioDevices } from './hybrid/audio-device-presentation';");
         result = replaceOnce(result, '  const [audioDevices, setAudioDevices] = useState<{ inputs: MediaDeviceInfo[], outputs: MediaDeviceInfo[] }>({ inputs: [], outputs: [] });\n', '');
         result = replaceBounded(result, '  const loadDevices = useCallback(async () => {', '\n  const rgbToHsl = useCallback', "  const audioDevices = useNativeAudioDevices(isAuth && store.modals.settings && settingsTab === 'audio');\n\n  const rgbToHsl = useCallback");
@@ -121,9 +131,9 @@ export function prototypeBuild(root, { nativeVideo = true, privateFrontend = fal
         result = replaceOnce(result, "                    }} />\n                  </div>\n                </div>\n                <div>\n                  <label className=\"text-xs font-bold text-textMuted mb-3 block tracking-wider\">{t('settings.privacy.visibility'", "                    }} /></span></fieldset>\n                  </div>\n                </div>\n                <div>\n                  <label className=\"text-xs font-bold text-textMuted mb-3 block tracking-wider\">{t('settings.privacy.visibility'");
         if (nativeVideo) {
           result = replaceOnce(result, '  const store = useAppStore();', '  const store = useAppStore();\n  const nativeStreamAvailable = useNativeStreamAvailability();');
-          result = replaceOnce(result, "import { isNativeAccount, hasNativeStartup, startNativeStartup, presentNativeAchievements, flushNativeAudioSettings } from './hybrid/signalr';", "import { isNativeAccount, hasNativeStartup, startNativeStartup, presentNativeAchievements, flushNativeAudioSettings } from './hybrid/signalr';\nimport { useNativeStreamAvailability } from './hybrid/stream-presentation';\nimport { isPrivateNativePresentation } from './hybrid/prototype';\nimport { currentStreamSession } from './hybrid/stream-adapter';\nimport { presentPickerCapture, presentCaptureStop } from './hybrid/stream-capture-presentation';");
+          result = replaceOnce(result, "import { isNativeAccount, hasNativeStartup, startNativeStartup, presentNativeAchievements, flushNativeAudioSettings } from './hybrid/signalr';", "import { isNativeAccount, hasNativeStartup, startNativeStartup, presentNativeAchievements, flushNativeAudioSettings } from './hybrid/signalr';\nimport { useNativeStreamAvailability } from './hybrid/stream-presentation';\nimport { isHybridNativePresentation } from './hybrid/prototype';\nimport { currentStreamSession } from './hybrid/stream-adapter';\nimport { presentPickerCapture, presentCaptureStop } from './hybrid/stream-capture-presentation';");
           result = replaceOnce(result, "import { currentStreamSession } from './hybrid/stream-adapter';", "import { currentStreamSession } from './hybrid/stream-adapter';\nimport { toggleNativeRemoteControl } from './hybrid/rc-surface';");
-          result = replaceOnce(result, '  const handleToggleRemoteControl = useCallback(() => {\n    const streamerId = store.activeStreamId;', "  const handleToggleRemoteControl = useCallback(() => {\n    if (isPrivateNativePresentation()) {\n      const peer = useAppStore.getState().activeStreamId;\n      if (peer && peer !== useAppStore.getState().currentUser?.id) void toggleNativeRemoteControl(peer).catch(() => { if (useAppStore.getState().activeStreamId === peer) store.setSystemToast(t('validation.connectionError')); });\n      return;\n    }\n    const streamerId = store.activeStreamId;");
+          result = replaceOnce(result, '  const handleToggleRemoteControl = useCallback(() => {\n    const streamerId = store.activeStreamId;', "  const handleToggleRemoteControl = useCallback(() => {\n    if (isHybridNativePresentation()) {\n      const peer = useAppStore.getState().activeStreamId;\n      if (peer && peer !== useAppStore.getState().currentUser?.id) void toggleNativeRemoteControl(peer).catch(() => { if (useAppStore.getState().activeStreamId === peer) store.setSystemToast(t('validation.connectionError')); });\n      return;\n    }\n    const streamerId = store.activeStreamId;");
           for (const [before, after] of [
             ['const isStreaming = streamer && (\n      streamer.isStreaming || (streamer.id === store.currentUser?.id && !!webrtc.localVideoStream) || Boolean(store.remoteVideoStreams[streamer.id])\n    );', 'const isStreaming = streamer && nativeStreamAvailable(streamer.id, !!(streamer.isStreaming || (streamer.id === store.currentUser?.id && !!webrtc.localVideoStream) || store.remoteVideoStreams[streamer.id]));'],
             ['const isRemoteStreaming = Boolean(store.currentCallUser.isStreaming || store.remoteVideoStreams[store.currentCallUser.id]);', 'const isRemoteStreaming = nativeStreamAvailable(store.currentCallUser.id, Boolean(store.currentCallUser.isStreaming || store.remoteVideoStreams[store.currentCallUser.id]));'],
@@ -137,8 +147,8 @@ export function prototypeBuild(root, { nativeVideo = true, privateFrontend = fal
           result = replaceOnce(result, 'store.remoteVideoStreams, showStreamPicker]);', 'store.remoteVideoStreams, showStreamPicker, nativeStreamAvailable]);');
           result = replaceOnce(result, 'store.voiceUsers, store.currentCallUser, store.currentUser]);', 'store.voiceUsers, store.currentCallUser, store.currentUser, nativeStreamAvailable]);');
           const capturePresentation = "{\n      current: owner => useAppStore.getState().currentUser?.id === owner,\n      started: (owner, quality, allowRemoteControl) => { store.updateUserStatus(owner, { isStreaming: true, streamQuality: quality, allowRemoteControl }); store.setStreamRemoteControlAllowed(allowRemoteControl); setShowStreamPicker(false); },\n      stopped: owner => { const latest = useAppStore.getState(); if (latest.activeStreamId === owner) { latest.setActiveStreamId(null); if (latest.isStreamFullscreen) latest.setStreamFullscreen(false); } latest.setStreamRemoteControlAllowed(false); latest.updateUserStatus(owner, { isStreaming: false, streamQuality: undefined, allowRemoteControl: false }); },\n      failed: () => store.setSystemToast(t('toasts.streamStartFailed', 'не удалось запустить трансляцию экрана'))\n    }";
-          result = replaceOnce(result, '  const handleStopStream = useCallback(async () => {\n    try {', '  const handleStopStream = useCallback(async () => {\n    if (isPrivateNativePresentation()) {\n      try { await presentCaptureStop(currentStreamSession(), ' + capturePresentation + "); } catch { if (useAppStore.getState().currentUser?.id === store.currentUser?.id) store.setSystemToast(t('validation.connectionError')); }\n      return;\n    }\n    try {");
-          result = replaceOnce(result, "  const handleStartStream = useCallback(async (sourceId: string, quality: 'low' | 'medium' | 'high' | 'camera', includeAudio: boolean, allowRemoteControl = false) => {\n    try {", "  const handleStartStream = useCallback(async (sourceId: string, quality: 'low' | 'medium' | 'high' | 'camera', includeAudio: boolean, allowRemoteControl = false) => {\n    if (isPrivateNativePresentation()) return presentPickerCapture(currentStreamSession(), { source: sourceId, quality, includeAudio, allowRemoteControl }, " + capturePresentation + ');\n    try {');
+          result = replaceOnce(result, '  const handleStopStream = useCallback(async () => {\n    try {', '  const handleStopStream = useCallback(async () => {\n    if (isHybridNativePresentation()) {\n      try { await presentCaptureStop(currentStreamSession(), ' + capturePresentation + "); } catch { if (useAppStore.getState().currentUser?.id === store.currentUser?.id) store.setSystemToast(t('validation.connectionError')); }\n      return;\n    }\n    try {");
+          result = replaceOnce(result, "  const handleStartStream = useCallback(async (sourceId: string, quality: 'low' | 'medium' | 'high' | 'camera', includeAudio: boolean, allowRemoteControl = false) => {\n    try {", "  const handleStartStream = useCallback(async (sourceId: string, quality: 'low' | 'medium' | 'high' | 'camera', includeAudio: boolean, allowRemoteControl = false) => {\n    if (isHybridNativePresentation()) return presentPickerCapture(currentStreamSession(), { source: sourceId, quality, includeAudio, allowRemoteControl }, " + capturePresentation + ');\n    try {');
           if (nativeStreamOnly) {
             result = replaceBounded(result, '  const handleStopStream = useCallback(async () => {', '\n  const openMyAchievements', `  const handleStopStream = useCallback(async () => {
     try { await presentCaptureStop(currentStreamSession(), ${capturePresentation}); }
@@ -168,7 +178,7 @@ export function prototypeBuild(root, { nativeVideo = true, privateFrontend = fal
   }, [store, t]);
 
   const openMyAchievements`);
-            result = replaceOnce(result, "import { isPrivateNativePresentation } from './hybrid/prototype';\n", '');
+            result = replaceOnce(result, "import { isHybridNativePresentation } from './hybrid/prototype';\n", '');
             result = replaceOnce(result, "import { RC_OP_PING, RC_OP_RESET, RC_OP_START, RC_OP_STOP } from './services/remoteControl';\n", '');
             result = replaceOnce(result, "import { RemoteControlPill } from './components/Stream/RemoteControlPill';\n", '');
             result = replaceOnce(result, '      <RemoteControlPill />\n', '');
@@ -292,8 +302,8 @@ export function prototypeBuild(root, { nativeVideo = true, privateFrontend = fal
         if (/<video\b|\.srcObject|PointerLock|windowControls|webrtcService/.test(result)) throw new Error('Browser stream surface survived native card transform');
       } else {
         result = replaceOnce(result, "import { CornersOut } from '@phosphor-icons/react'", "import { CornersOut } from '@phosphor-icons/react'\nimport { NativeProbeSurface, hasNativeProbeStream } from '../../hybrid/NativeProbeSurface'");
-        result = replaceOnce(result, "import { NativeProbeSurface, hasNativeProbeStream } from '../../hybrid/NativeProbeSurface'", "import { NativeProbeSurface, hasNativeProbeStream } from '../../hybrid/NativeProbeSurface'\nimport { NativeStreamSurface } from '../../hybrid/stream-surface'\nimport { isPrivateNativePresentation } from '../../hybrid/prototype'");
-        result = replaceOnce(result, "import { isPrivateNativePresentation } from '../../hybrid/prototype'", "import { isPrivateNativePresentation } from '../../hybrid/prototype'\nimport { useNativeRemoteControlSurface } from '../../hybrid/rc-surface'");
+        result = replaceOnce(result, "import { NativeProbeSurface, hasNativeProbeStream } from '../../hybrid/NativeProbeSurface'", "import { NativeProbeSurface, hasNativeProbeStream } from '../../hybrid/NativeProbeSurface'\nimport { NativeStreamSurface } from '../../hybrid/stream-surface'\nimport { isHybridNativePresentation } from '../../hybrid/prototype'");
+        result = replaceOnce(result, "import { isHybridNativePresentation } from '../../hybrid/prototype'", "import { isHybridNativePresentation } from '../../hybrid/prototype'\nimport { useNativeRemoteControlSurface } from '../../hybrid/rc-surface'");
         result = replaceOnce(result, '  const isLocal = user.id === currentUserId', '  const isLocal = user.id === currentUserId\n  useNativeRemoteControlSurface(rootRef, user.id, !!isFullscreen, isLocal)');
         for (const anchor of [
           '  const clipCursorToVideo = useCallback(() => {',
@@ -311,11 +321,11 @@ export function prototypeBuild(root, { nativeVideo = true, privateFrontend = fal
           '  const handleWheel = (e: React.WheelEvent<HTMLVideoElement>) => {'
         ]) {
           const newline = anchor.indexOf('\n');
-          const after = newline < 0 ? anchor + '\n    if (isPrivateNativePresentation()) return' : anchor.slice(0, newline) + '\n    if (isPrivateNativePresentation()) return' + anchor.slice(newline);
+          const after = newline < 0 ? anchor + '\n    if (isHybridNativePresentation()) return' : anchor.slice(0, newline) + '\n    if (isHybridNativePresentation()) return' + anchor.slice(newline);
           result = replaceOnce(result, anchor, after);
         }
-        result = replaceOnce(result, '    if (isLocal || !stream) return', '    if (isPrivateNativePresentation() || hasNativeProbeStream(user.id) || isLocal || !stream) return');
-        result = replaceOnce(result, '    const tracks = stream ? stream.getVideoTracks() : []', '    if (isPrivateNativePresentation()) return null\n    const tracks = stream ? stream.getVideoTracks() : []');
+        result = replaceOnce(result, '    if (isLocal || !stream) return', '    if (isHybridNativePresentation() || hasNativeProbeStream(user.id) || isLocal || !stream) return');
+        result = replaceOnce(result, '    const tracks = stream ? stream.getVideoTracks() : []', '    if (isHybridNativePresentation()) return null\n    const tracks = stream ? stream.getVideoTracks() : []');
         result = replaceOnce(result, "    if (mode !== 'normal') {", "    if (hasNativeProbeStream(user.id)) return\n    if (mode !== 'normal') {");
         result = replaceOnce(result, "    if (mode === 'normal' || isLocal) return\n    webrtcService.enforceVideoZeroPlayoutDelay", "    if (hasNativeProbeStream(user.id) || mode === 'normal' || isLocal) return\n    webrtcService.enforceVideoZeroPlayoutDelay");
         result = replaceOnce(result, '    setHasFirstFrame(false)\n  }, [stream])', '    if (!hasNativeProbeStream(user.id)) setHasFirstFrame(false)\n  }, [stream])');
@@ -329,14 +339,14 @@ export function prototypeBuild(root, { nativeVideo = true, privateFrontend = fal
         const video = result.slice(start, end + '\n        />'.length);
         if (!video.includes('object-contain') || !video.includes('onLoadedMetadata')) throw new Error('Original focused video contract changed');
         result = replaceOnce(result, video, '        {hasNativeProbeStream(user.id) ? (\n          <NativeProbeSurface userId={user.id} onReady={setHasFirstFrame} onRatioChange={onRatioChange} />\n        ) : (\n' + video + '\n        )}');
-        result = replaceOnce(result, '          {hasNativeProbeStream(user.id) ? (', '          {isPrivateNativePresentation() ? (\n            <NativeStreamSurface userId={user.id} thumbnail onReady={setHasFirstFrame} />\n          ) : hasNativeProbeStream(user.id) ? (');
-        result = replaceOnce(result, '        {hasNativeProbeStream(user.id) ? (', '        {isPrivateNativePresentation() ? (\n          <NativeStreamSurface userId={user.id} onReady={setHasFirstFrame} onRatioChange={onRatioChange} />\n        ) : hasNativeProbeStream(user.id) ? (');
-        result = replaceOnce(result, "    if (hasNativeProbeStream(user.id)) return\n    if (mode !== 'normal')", "    if (isPrivateNativePresentation() || hasNativeProbeStream(user.id)) return\n    if (mode !== 'normal')");
-        result = replaceOnce(result, '    if (isCapturing && captureVideoRef.current && stream)', '    if (!isPrivateNativePresentation() && isCapturing && captureVideoRef.current && stream)');
-        result = replaceOnce(result, "    if (mode === 'normal' || !videoRef.current) return", "    if (isPrivateNativePresentation() || mode === 'normal' || !videoRef.current) return");
-        result = replaceOnce(result, "    if (hasNativeProbeStream(user.id) || mode === 'normal' || isLocal) return", "    if (isPrivateNativePresentation() || hasNativeProbeStream(user.id) || mode === 'normal' || isLocal) return");
-        result = replaceOnce(result, '    if (!hasNativeProbeStream(user.id)) setHasFirstFrame(false)', '    if (!isPrivateNativePresentation() && !hasNativeProbeStream(user.id)) setHasFirstFrame(false)');
-        result = replaceOnce(result, '{!snapshot && !(hasNativeProbeStream(user.id) && hasFirstFrame)', '{!snapshot && !((isPrivateNativePresentation() || hasNativeProbeStream(user.id)) && hasFirstFrame)');
+        result = replaceOnce(result, '          {hasNativeProbeStream(user.id) ? (', '          {isHybridNativePresentation() ? (\n            <NativeStreamSurface userId={user.id} thumbnail onReady={setHasFirstFrame} />\n          ) : hasNativeProbeStream(user.id) ? (');
+        result = replaceOnce(result, '        {hasNativeProbeStream(user.id) ? (', '        {isHybridNativePresentation() ? (\n          <NativeStreamSurface userId={user.id} onReady={setHasFirstFrame} onRatioChange={onRatioChange} />\n        ) : hasNativeProbeStream(user.id) ? (');
+        result = replaceOnce(result, "    if (hasNativeProbeStream(user.id)) return\n    if (mode !== 'normal')", "    if (isHybridNativePresentation() || hasNativeProbeStream(user.id)) return\n    if (mode !== 'normal')");
+        result = replaceOnce(result, '    if (isCapturing && captureVideoRef.current && stream)', '    if (!isHybridNativePresentation() && isCapturing && captureVideoRef.current && stream)');
+        result = replaceOnce(result, "    if (mode === 'normal' || !videoRef.current) return", "    if (isHybridNativePresentation() || mode === 'normal' || !videoRef.current) return");
+        result = replaceOnce(result, "    if (hasNativeProbeStream(user.id) || mode === 'normal' || isLocal) return", "    if (isHybridNativePresentation() || hasNativeProbeStream(user.id) || mode === 'normal' || isLocal) return");
+        result = replaceOnce(result, '    if (!hasNativeProbeStream(user.id)) setHasFirstFrame(false)', '    if (!isHybridNativePresentation() && !hasNativeProbeStream(user.id)) setHasFirstFrame(false)');
+        result = replaceOnce(result, '{!snapshot && !(hasNativeProbeStream(user.id) && hasFirstFrame)', '{!snapshot && !((isHybridNativePresentation() || hasNativeProbeStream(user.id)) && hasFirstFrame)');
       }
       return { code: result, map: null };
     },
@@ -353,7 +363,7 @@ export function prototypeBuild(root, { nativeVideo = true, privateFrontend = fal
         if (/\/services\/(signalr|webrtc|chatPeer)\.ts$|\/chat\/(chatDb|chatCrypto)\.ts$|\/src\/(main|preload)\//.test(normalized)) {
           throw new Error('Legacy engine entered hybrid prototype bundle: ' + normalized);
         }
-        if (privateFrontend && /\/hybrid\/(NativeVideoProbe|NativeLayoutProbe|NativeProbeSurface|probe-session)\.(ts|tsx)$/.test(normalized)) throw new Error('Fixture entered private renderer bundle: ' + normalized);
+        if (productionFrontend && /\/hybrid\/(NativeVideoProbe|NativeLayoutProbe|NativeProbeSurface|probe-session)\.(ts|tsx)$/.test(normalized)) throw new Error('Fixture entered production renderer bundle: ' + normalized);
       }
     }
   };

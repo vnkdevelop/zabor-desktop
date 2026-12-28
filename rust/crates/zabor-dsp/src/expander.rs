@@ -228,7 +228,7 @@ impl MakeupAgc {
     pub fn new(sample_rate: f64) -> Self {
         Self {
             target_rms_db: -18.0,
-            max_gain_db: 8.0,
+            max_gain_db: 4.5,
             gain_db: 0.0,
             sample_rate: sample_rate.max(1.0),
         }
@@ -253,7 +253,7 @@ impl MakeupAgc {
             .fold(0.0_f64, f64::max);
         let db = lin_to_db(rms);
         let dt_ms = samples.len() as f64 * 1000.0 / self.sample_rate;
-        if speech_active && db > -48.0 {
+        if speech_active && db > -38.0 {
             let desired = (self.target_rms_db - db).clamp(0.0, self.max_gain_db);
             let peak_cap = if peak > 1e-4 {
                 lin_to_db(0.89 / peak).clamp(0.0, self.max_gain_db)
@@ -265,7 +265,7 @@ impl MakeupAgc {
             let alpha = 1.0 - (-dt_ms / tau).exp();
             self.gain_db += alpha * (target - self.gain_db);
         } else {
-            let alpha = 1.0 - (-dt_ms / 15_000.0).exp();
+            let alpha = 1.0 - (-dt_ms / 3_000.0).exp();
             self.gain_db += alpha * (0.0 - self.gain_db);
         }
         let max_safe_lin = if peak > 1e-4 {

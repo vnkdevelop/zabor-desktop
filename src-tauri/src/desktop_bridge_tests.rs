@@ -188,7 +188,7 @@ impl Backend for Platform {
 
 fn owner(root: &Path, actual_writer: bool, fail_save: bool) -> Arc<Owner> {
     let profile =
-        Arc::new(Profile::open(&root.join(if cfg!(feature = "hybrid-standard") { "zabor-desktop-hybrid/native-profile" } else { "zabor-desktop-hybrid-private/native-profile" })).unwrap());
+        Arc::new(Profile::open(&root.join("zabor-desktop-hybrid/native-profile")).unwrap());
     let local = json!({"nativeDesktop":{"openAtLogin":false,"minimizeToTray":true},"futureNative":{"unchanged":true},"relayOnly":true,"language":"en"});
     profile.write_settings(&local).unwrap();
     Arc::new(Owner {
@@ -214,7 +214,7 @@ fn temporary() -> tempfile::TempDir {
 fn bridge(owner: Arc<Owner>, platform: Arc<Platform>) -> Arc<Bridge> {
     Bridge::new(
         7,
-        Path::new(r"C:\Owned Test\hybrid-private.exe"),
+        Path::new(r"C:\Owned Test\hybrid.exe"),
         owner,
         platform,
     )
@@ -250,7 +250,7 @@ impl SettingsOwner for NativeOwner {
 }
 
 fn native_owner(root: &Path) -> Arc<NativeOwner> {
-    let profile = Arc::new(Profile::open(&root.join(if cfg!(feature = "hybrid-standard") { "zabor-desktop-hybrid/native-profile" } else { "zabor-desktop-hybrid-private/native-profile" })).unwrap());
+    let profile = Arc::new(Profile::open(&root.join("zabor-desktop-hybrid/native-profile")).unwrap());
     profile.write_settings(&json!({"nativeDesktop":{"openAtLogin":false,"minimizeToTray":true},"futureNative":{"unchanged":true},"language":"en"})).unwrap();
     let application = Arc::new(zabor_native::application::Application::start("http://127.0.0.1:9/zabor_v3".into(), Some(profile.clone()), Arc::new(|_| {}), Arc::new(|_| {})).unwrap());
     Arc::new(NativeOwner { application, profile })
@@ -261,7 +261,7 @@ async fn native_desktop_saved_receipt_waits_for_original_application_writer_with
     let temporary = temporary();
     let owner = native_owner(temporary.path());
     let platform = Arc::new(Platform::default());
-    let bridge = Bridge::new(7, Path::new(r"C:\Owned Test\hybrid-private.exe"), owner.clone(), platform).unwrap();
+    let bridge = Bridge::new(7, Path::new(r"C:\Owned Test\hybrid.exe"), owner.clone(), platform).unwrap();
     let pending = bridge.action(7, json!({"kind":"set-auto-launch","enabled":true}));
     tokio::pin!(pending);
     assert!(tokio::time::timeout(Duration::from_millis(20), pending.as_mut()).await.is_err());
@@ -288,7 +288,7 @@ async fn native_desktop_wrong_profile_or_retired_application_is_rejected_before_
 }
 
 #[test]
-fn private_autostart_is_quoted_local_executable_with_the_supported_minimized_route() {
+fn hybrid_autostart_is_quoted_local_executable_with_the_supported_minimized_route() {
     assert_eq!(
         autostart_command(Path::new(r"C:\Program Files\Hybrid\private.exe")).unwrap(),
         r#""C:\Program Files\Hybrid\private.exe" --minimized"#
@@ -434,7 +434,7 @@ async fn retired_public_quit_cannot_escalate_or_join_an_inflight_close() {
 }
 
 #[tokio::test]
-async fn native_writer_preserves_unknown_fields_and_session_while_only_private_run_value_changes() {
+async fn native_writer_preserves_unknown_fields_and_session_while_only_hybrid_run_value_changes() {
     let root = temporary();
     let owner = owner(root.path(), true, false);
     let session = owner.profile.root().join("session.enc");
@@ -467,7 +467,7 @@ async fn native_writer_preserves_unknown_fields_and_session_while_only_private_r
     assert_eq!(registry["zabor-native-dev"], "dev-unchanged");
     assert_eq!(
         registry[AUTOSTART_VALUE_NAME],
-        r#""C:\Owned Test\hybrid-private.exe" --minimized"#
+        r#""C:\Owned Test\hybrid.exe" --minimized"#
     );
     assert!(platform
         .registry_calls
@@ -596,13 +596,13 @@ async fn missing_tray_never_hides_the_only_window() {
 }
 
 #[tokio::test]
-async fn storage_failure_rolls_back_only_the_original_private_command_and_stays_failed() {
+async fn storage_failure_rolls_back_only_the_original_hybrid_command_and_stays_failed() {
     let root = temporary();
     let owner = owner(root.path(), false, true);
     let platform = Arc::new(Platform::default());
     platform.registry.lock().unwrap().insert(
         AUTOSTART_VALUE_NAME.into(),
-        r#""C:\Owned Test\hybrid-private.exe" --minimized"#.into(),
+        r#""C:\Owned Test\hybrid.exe" --minimized"#.into(),
     );
     let bridge = bridge(owner.clone(), platform.clone());
     assert_eq!(
@@ -613,7 +613,7 @@ async fn storage_failure_rolls_back_only_the_original_private_command_and_stays_
     );
     assert_eq!(
         platform.registry.lock().unwrap()[AUTOSTART_VALUE_NAME],
-        r#""C:\Owned Test\hybrid-private.exe" --minimized"#
+        r#""C:\Owned Test\hybrid.exe" --minimized"#
     );
     assert_eq!(
         bridge.action(7, json!({"kind":"snapshot"})).await,

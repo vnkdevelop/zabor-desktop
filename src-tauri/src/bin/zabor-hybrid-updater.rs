@@ -18,13 +18,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     if arguments.as_slice() == ["--reset-hybrid-data"] { return hybrid_update::reset_local_data().map_err(Into::into); }
     if arguments.as_slice() == ["--close-installed-hybrid"] { return zabor_desktop_platform::install_lease::close_installed_hybrid().map_err(Into::into); }
+    if arguments.as_slice() == ["--close-legacy-splash"] { return zabor_desktop_platform::install_lease::close_legacy_updater_splash().map_err(Into::into); }
     let [route, descriptor] = arguments.as_slice() else { return Err("hybrid-update-helper-arguments-rejected".into()); };
     if route != "--hybrid-update-handoff" { return Err("hybrid-update-helper-arguments-rejected".into()); }
     let directory = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("hybrid-update-storage-rejected")?).join("zabor-desktop-hybrid/updater");
     if std::env::current_exe()? != directory.join("zabor-hybrid-updater.exe") { return Err("hybrid-update-helper-path-rejected".into()); }
     let _namespace = hybrid_update::pin_directory(&directory)?;
     let mut receipt = zabor_desktop_platform::install_handoff::Receipt::receive(descriptor)?;
-    let expected = zabor_desktop_platform::install_handoff::hybrid_install_root()?.join("zabor-hybrid.exe");
+    let expected = zabor_desktop_platform::install_handoff::hybrid_install_root()?.join("ZABOR.exe");
     if receipt.original().identity().image != expected || receipt.files().len() != 2 { return Err("hybrid-update-original-rejected".into()); }
     let mut raw = Vec::new();
     receipt.files()[1].seek(SeekFrom::Start(0))?;
@@ -47,12 +48,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut options = OpenOptions::new();
     { use std::os::windows::fs::OpenOptionsExt; options.read(true).share_mode(1).custom_flags(0x00200000); }
     let pinned: File = options.open(&setup)?;
-    let result = std::process::Command::new(setup.as_os_str()).arg("/UPDATE").status();
+    let exit_code = zabor_desktop_platform::install_handoff::run_elevated_installer(setup.as_ref(), "/UPDATE");
     drop(pinned);
     setup.close()?;
     drop(receipt);
     zabor_desktop_platform::install_transaction::delete_verified_file(&handoff.source_path, Some(source_identity))?;
-    if !result?.success() { return Err("hybrid-update-installation-failed".into()); }
+    if exit_code? != 0 { return Err("hybrid-update-installation-failed".into()); }
     Ok(())
 }
 

@@ -9,7 +9,7 @@ import { useChatStore } from '../store/useChatStore';
 import { desktopControls, installPlatform, invoke, isWindowHidden, subscribeWindowVisibility, type ProbeInfo } from './platform';
 import { NativeVideoProbe } from './NativeVideoProbe';
 import { NativeLayoutProbe, setProbeLayout } from './NativeLayoutProbe';
-import { PrototypeOperationError, reportPrototypeError, privateRuntimeInfo, setPrivateNativePresentation } from './prototype';
+import { PrototypeOperationError, reportPrototypeError, hybridRuntimeInfo, setHybridNativePresentation } from './prototype';
 import { installAccountFixture, installNativeAccount, isAccountFixture, accountAudioContext, subscribeNativeStreams, signalRService, getNativeRelayOnly, setNativeRelayOnly } from './signalr';
 import { showNativeSystemToast, subscribeNativeRcChanges } from './signalr';
 import { installAudioFixture } from './audio';
@@ -71,9 +71,9 @@ function installRemoteControl() {
 
 async function start() {
   const contract = await invoke<unknown>('probe_info');
-  if (contract && typeof contract === 'object' && 'mode' in contract && (contract.mode === 'private-native' || contract.mode === 'hybrid-native')) {
-    const info = privateRuntimeInfo(contract);
-    if (window.location.search || window.location.hash) throw new Error('private-native-route-required');
+  if (contract && typeof contract === 'object' && 'mode' in contract && contract.mode === 'hybrid-native') {
+    const info = hybridRuntimeInfo(contract);
+    if (window.location.search || window.location.hash) throw new Error('hybrid-native-route-required');
     const cleanups: Array<() => void | Promise<void>> = [];
     let cleanupTask: Promise<void> | null = null;
     const cleanup = (): Promise<void> => {
@@ -86,8 +86,8 @@ async function start() {
       return cleanupTask;
     };
     try {
-      setPrivateNativePresentation(true);
-      cleanups.push(() => setPrivateNativePresentation(false));
+      setHybridNativePresentation(true);
+      cleanups.push(() => setHybridNativePresentation(false));
       cleanups.push(installNativeAccount());
       cleanups.push(await installPlatform(info, callback => signalRService.onConnectionUpdate(() => callback()), { getRelayOnly: getNativeRelayOnly, setRelayOnly: setNativeRelayOnly }));
       cleanups.push(installAudioFixture(accountAudioContext));
@@ -144,14 +144,14 @@ async function start() {
   let disposeRc: (() => Promise<void>) | null = null;
   if (info.streamFixture) {
     try {
-      setPrivateNativePresentation(true);
+      setHybridNativePresentation(true);
       disposeStreams = await installNativeStreamConnection();
       disposeRc = await installRemoteControl();
     }
     catch (error) {
       await disposeRc?.();
       await disposeStreams?.();
-      disposeAudio(); disposeAccount(); disposePlatform(); setPrivateNativePresentation(false); throw error;
+      disposeAudio(); disposeAccount(); disposePlatform(); setHybridNativePresentation(false); throw error;
     }
   }
   const onRejection = (event: PromiseRejectionEvent) => {
@@ -178,7 +178,7 @@ async function start() {
       disposeAudio();
       disposeAccount();
       disposePlatform();
-      if (info.streamFixture) setPrivateNativePresentation(false);
+      if (info.streamFixture) setHybridNativePresentation(false);
       window.removeEventListener('unhandledrejection', onRejection);
       if (failed) throw failed;
     })();

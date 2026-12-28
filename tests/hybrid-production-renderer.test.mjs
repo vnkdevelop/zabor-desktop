@@ -10,14 +10,14 @@ const root = path.resolve('.');
 const read = name => readFileSync(path.join(root, name), 'utf8');
 
 test('private release renderer removes fixture routes, sample authentication and probe modules at build time', () => {
-  const plugin = prototypeBuild(root, { privateFrontend: true });
+  const plugin = prototypeBuild(root, { productionFrontend: true });
   for (const name of ['hybrid/main.tsx', 'App.tsx', 'components/Stream/StreamCard.tsx']) {
     const file = path.join(root, 'src/renderer/src', name), source = readFileSync(file, 'utf8');
     const result = plugin.transform(source, file).code;
     assert.doesNotMatch(result, /NativeVideoProbe|NativeLayoutProbe|NativeProbeSurface|hasNativeProbeStream|prototype-owner|prototype-friend|prototype-channel|URLSearchParams/);
     assert.equal(readFileSync(file, 'utf8'), source);
     if (name === 'hybrid/main.tsx') {
-      assert.match(result, /privateRuntimeInfo\(contract\)/);
+      assert.match(result, /hybridRuntimeInfo\(contract\)/);
       assert.match(result, /window.location.search \|\| window.location.hash/);
       assert.match(result, /installNativeAccount\(\)/);
       assert.doesNotMatch(result, /installAccountFixture|useChatStore|Badge/);
@@ -34,7 +34,7 @@ test('private release renderer removes fixture routes, sample authentication and
     }
   }
   for (const module of ['NativeProbeSurface.tsx', 'NativeVideoProbe.tsx', 'NativeLayoutProbe.tsx', 'probe-session.ts']) {
-    assert.throws(() => plugin.generateBundle.call({ getModuleIds: () => [path.join(root, 'src/renderer/src/hybrid', module)] }), /Fixture entered private renderer/);
+    assert.throws(() => plugin.generateBundle.call({ getModuleIds: () => [path.join(root, 'src/renderer/src/hybrid', module)] }), /Fixture entered production renderer/);
   }
   const source = read('src/renderer/src/hybrid/main.tsx');
   assert.equal(prototypeBuild(root).transform(source, path.join(root, 'src/renderer/src/hybrid/main.tsx')), null);
@@ -46,14 +46,14 @@ test('private release renderer removes fixture routes, sample authentication and
 
 test('private-only renderer rejects prototype or malformed native contract before installing any runtime', async () => {
   const file = path.join(root, 'src/renderer/src/hybrid/main.tsx');
-  const source = prototypeBuild(root, { privateFrontend: true }).transform(readFileSync(file, 'utf8'), file).code;
+  const source = prototypeBuild(root, { productionFrontend: true }).transform(readFileSync(file, 'utf8'), file).code;
   for (const contract of [null, { protocol: 1, mode: 'ui-prototype' }, { protocol: 1, mode: 'private-native' }]) {
     const calls = [], target = { textContent: '' };
     vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText, {
       exports: {}, window: { location: { search: '', hash: '' } }, document: { addEventListener() {}, getElementById: () => target }, console: { error: () => calls.push('failed') },
       require: name => {
         if (name === './platform') return { invoke: async () => contract };
-        if (name === './prototype') return { privateRuntimeInfo: () => { throw new Error('invalid-private-contract'); } };
+        if (name === './prototype') return { hybridRuntimeInfo: () => { throw new Error('invalid-private-contract'); } };
         if (name === '../i18n') return { default: { t: key => key } };
         if (name === './signalr') return { installNativeAccount: () => calls.push('account') };
         return {};
@@ -65,7 +65,7 @@ test('private-only renderer rejects prototype or malformed native contract befor
 });
 
 test('private App, entry and stream card transformations typecheck against the original UI', () => {
-  const plugin = prototypeBuild(root, { privateFrontend: true });
+  const plugin = prototypeBuild(root, { productionFrontend: true });
   const transformed = new Map(['App.tsx', 'hybrid/main.tsx', 'components/Stream/StreamCard.tsx'].map(name => {
     const file = path.join(root, 'src/renderer/src', name);
     return [file, plugin.transform(readFileSync(file, 'utf8'), file).code];
@@ -84,7 +84,7 @@ test('private App, entry and stream card transformations typecheck against the o
 
 function lifecycleFixture() {
   const file = path.join(root, 'src/renderer/src/App.tsx');
-  const source = prototypeBuild(root, { privateFrontend: true }).transform(readFileSync(file, 'utf8'), file).code;
+  const source = prototypeBuild(root, { productionFrontend: true }).transform(readFileSync(file, 'utf8'), file).code;
   const syntax = ts.createSourceFile(file, source, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX);
   const hooks = {}, effects = [];
   const visit = node => {

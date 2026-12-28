@@ -60,6 +60,7 @@ pub use sfu::{DeliveryMode, StreamDelivery};
 pub mod remote_control;
 use remote_control::RemoteChannel;
 pub use remote_control::{ChannelLease, RemoteControlEvent};
+pub mod direct_udp;
 pub mod ultra_voice;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -94,6 +95,10 @@ impl PeerLifetime {
             commit: Mutex::new(()),
             stream_audio_mids: Mutex::new(BTreeSet::new()),
         }))
+    }
+    #[cfg(test)]
+    pub(crate) fn test_alive() -> Self {
+        Self::new()
     }
     pub fn is_alive(&self) -> bool {
         self.0.alive.load(Ordering::Acquire)
@@ -394,8 +399,10 @@ pub struct MediaEngine {
     allowed: BTreeSet<String>,
     config: RtcConfiguration,
     voice_audio_controls: Option<Weak<AudioControls>>,
-    ull_mixer: Option<Arc<crate::audio_mix::AudioMixer>>,
+    udp_identity: Option<Arc<direct_udp::DirectUdpIdentity>>,
+    ull_mixer: Arc<Mutex<Option<Arc<crate::audio_mix::AudioMixer>>>>,
     ull_tx_peers: Arc<Mutex<Vec<Arc<ultra_voice::UllTxPeerHandle>>>>,
+    ull_tx_peers_rev: Arc<AtomicU64>,
     negotiated_ultra_voice: bool,
     events: mpsc::Sender<MediaEvent>,
     microphone: Option<RtcAudioTrack>,
@@ -422,8 +429,10 @@ impl MediaEngine {
                 allowed: BTreeSet::new(),
                 config: RtcConfiguration::default(),
                 voice_audio_controls: None,
-                ull_mixer: None,
+                udp_identity: None,
+                ull_mixer: Arc::new(Mutex::new(None)),
                 ull_tx_peers: Arc::new(Mutex::new(Vec::new())),
+                ull_tx_peers_rev: Arc::new(AtomicU64::new(1)),
                 negotiated_ultra_voice: false,
                 events,
                 microphone: None,
@@ -447,12 +456,22 @@ impl MediaEngine {
         self.negotiated_ultra_voice = self.ultra_voice();
     }
 
+    pub(crate) fn set_udp_identity(&mut self, identity: Option<Arc<direct_udp::DirectUdpIdentity>>) {
+        self.udp_identity = identity;
+    }
+
     pub(crate) fn attach_ull_mixer(&mut self, mixer: Arc<crate::audio_mix::AudioMixer>) {
-        self.ull_mixer = Some(mixer);
+        if let Ok(mut guard) = self.ull_mixer.lock() {
+            *guard = Some(mixer);
+        }
     }
 
     pub(crate) fn ull_tx_peers(&self) -> Arc<Mutex<Vec<Arc<ultra_voice::UllTxPeerHandle>>>> {
         self.ull_tx_peers.clone()
+    }
+
+    pub(crate) fn ull_tx_peers_rev(&self) -> Arc<AtomicU64> {
+        self.ull_tx_peers_rev.clone()
     }
 
     fn ultra_voice(&self) -> bool {
@@ -493,6 +512,7 @@ impl MediaEngine {
             .filter(|peer| peer != &self.local_id)
             .collect();
         self.peers.retain(|id, _| self.allowed.contains(id));
+        self.ull_tx_peers_rev.fetch_add(1, Ordering::AcqRel);
         self.viewers.retain(|id, _| self.allowed.contains(id));
         self.controllers.retain(|id| self.allowed.contains(id));
         self.sfu
@@ -509,6 +529,7 @@ impl MediaEngine {
 
     pub fn disconnect_peer(&mut self, peer: &str) {
         self.peers.remove(peer);
+        self.ull_tx_peers_rev.fetch_add(1, Ordering::AcqRel);
         self.viewers.remove(peer);
         self.controllers.remove(peer);
         self.sfu.subscribers.remove(peer);
@@ -789,8 +810,10 @@ impl MediaEngine {
                 }
                 if matches!(event.track, MediaStreamTrack::Video(_))
                     && matches!(
-                        event.transceiver.current_direction(),
-                        Some(RtpTransceiverDirection::Inactive | RtpTransceiverDirection::SendOnly)
+                        event.transceiver.direction(),
+                        RtpTransceiverDirection::Inactive
+                            | RtpTransceiverDirection::SendOnly
+                            | RtpTransceiverDirection::Stopped
                     )
                 {
                     return;
@@ -893,12 +916,27 @@ impl MediaEngine {
             let ultra_voice = if self.data_only {
                 None
             } else {
+                let relay_only = self.config.ice_transport_type == IceTransportsType::Relay;
+                let stun_urls: Vec<String> = if relay_only {
+                    Vec::new()
+                } else {
+                    self.config
+                        .ice_servers
+                        .iter()
+                        .flat_map(|s| s.urls.iter())
+                        .filter(|u| u.starts_with("stun:"))
+                        .cloned()
+                        .collect()
+                };
                 ultra_voice::UltraVoiceChannel::new(
                     &connection,
                     id,
                     &lifetime,
                     self.voice_audio_controls.as_ref().and_then(Weak::upgrade),
                     self.ull_mixer.clone(),
+                    relay_only,
+                    stun_urls,
+                    self.udp_identity.clone(),
                 )
                 .ok()
             };
@@ -907,6 +945,7 @@ impl MediaEngine {
                     list.retain(|h| h.lifetime.is_alive());
                     list.push(ch.tx_handle(&lifetime));
                 }
+                self.ull_tx_peers_rev.fetch_add(1, Ordering::AcqRel);
             }
             self.peers.insert(
                 id.to_owned(),
@@ -1129,6 +1168,10 @@ impl MediaEngine {
         if let Some(lifetime) = self.local_video_lifetime.take() { lifetime.invalidate(); }
         self.viewers.clear();
         self.peers.clear();
+        if let Ok(mut list) = self.ull_tx_peers.lock() {
+            list.clear();
+        }
+        self.ull_tx_peers_rev.fetch_add(1, Ordering::AcqRel);
         self.allowed.clear();
         if let Some(track) = self.microphone.take() {
             track.set_enabled(false);
@@ -1203,16 +1246,35 @@ fn voice_opus_profile(sdp: &str, ultra: bool) -> Option<String> {
         }
         if let Some(params) = line.strip_prefix(&fmtp_prefix) {
             output.push_str(&fmtp_prefix);
-            let mut bitrate = 64_000;
+            let mut bitrate = 96_000;
+            let mut has_maxplayback = false;
+            let mut has_maxcapture = false;
+            let mut has_dtx = false;
             for param in params.split(';').map(str::trim).filter(|param| !param.is_empty()) {
                 if let Some(value) = param.strip_prefix("maxaveragebitrate=") {
                     if let Ok(value) = value.parse::<u32>() {
                         bitrate = bitrate.min(value);
                     }
                 } else {
+                    if param.starts_with("maxplaybackrate=") {
+                        has_maxplayback = true;
+                    } else if param.starts_with("sprop-maxcapturerate=") {
+                        has_maxcapture = true;
+                    } else if param.starts_with("usedtx=") {
+                        has_dtx = true;
+                    }
                     output.push_str(param);
                     output.push(';');
                 }
+            }
+            if !has_maxplayback {
+                output.push_str("maxplaybackrate=48000;");
+            }
+            if !has_maxcapture {
+                output.push_str("sprop-maxcapturerate=48000;");
+            }
+            if !has_dtx {
+                output.push_str("usedtx=0;");
             }
             output.push_str("maxaveragebitrate=");
             output.push_str(&bitrate.to_string());
@@ -1223,7 +1285,7 @@ fn voice_opus_profile(sdp: &str, ultra: bool) -> Option<String> {
     }
     if opus_params.is_none() {
         output.push_str(&fmtp_prefix);
-        output.push_str("maxaveragebitrate=64000\r\n");
+        output.push_str("maxplaybackrate=48000;sprop-maxcapturerate=48000;usedtx=0;maxaveragebitrate=96000\r\n");
     }
     if short_packets {
         output.push_str("a=ptime:10\r\na=maxptime:10\r\n");
@@ -1289,7 +1351,7 @@ mod tests {
         let stream = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 stereo=1;maxaveragebitrate=128000\r\na=ptime:20\r\n";
         let sdp = format!("v=0\r\n{voice}{stream}");
         let normal = voice_opus_profile(&sdp, false).unwrap();
-        assert!(normal.contains("minptime=10;useinbandfec=1;maxaveragebitrate=64000\r\n"));
+        assert!(normal.contains("minptime=10;useinbandfec=1;maxplaybackrate=48000;sprop-maxcapturerate=48000;usedtx=0;maxaveragebitrate=96000\r\n"));
         assert!(normal.ends_with(stream));
         assert!(!normal.contains("a=ptime:10"));
         let ultra = voice_opus_profile(&sdp, true).unwrap();
@@ -1297,7 +1359,7 @@ mod tests {
         assert!(ultra.ends_with(stream));
         let restricted = sdp.replace("minptime=10;useinbandfec=1", "minptime=20;maxaveragebitrate=24000");
         let restricted = voice_opus_profile(&restricted, true).unwrap();
-        assert!(restricted.contains("minptime=20;maxaveragebitrate=24000\r\n"));
+        assert!(restricted.contains("minptime=20;maxplaybackrate=48000;sprop-maxcapturerate=48000;usedtx=0;maxaveragebitrate=24000\r\n"));
         assert!(!restricted.contains("a=ptime:10"));
     }
 

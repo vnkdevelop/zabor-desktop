@@ -2097,13 +2097,15 @@ export default function App() {
         return 'ok';
       }
 
-      setCaptchaAnswer('');
-      fetchCaptcha();
       if (signalRService.lastRegisterError === 'CAPTCHA_INVALID') {
+        setCaptchaAnswer('');
+        fetchCaptcha();
         setError(t('validation.invalidCaptcha', 'неверный код с картинки'));
         return 'captcha_error';
       }
       if (signalRService.lastRegisterError === 'CAPTCHA_EXPIRED') {
+        setCaptchaAnswer('');
+        fetchCaptcha();
         setError(t('validation.expiredCaptcha', 'код устарел, обновите картинку'));
         return 'captcha_error';
       }
@@ -2119,6 +2121,8 @@ export default function App() {
       if (existsNow && !signalRService.lastAuthThrottleMessage) {
         return 'login_taken';
       }
+      setCaptchaAnswer('');
+      fetchCaptcha();
       setError(t('validation.registerError', 'ошибка регистрации'));
       return 'error';
     } catch {
@@ -4549,19 +4553,6 @@ export default function App() {
             )}
             {settingsTab === 'account' && (
               <AccountSettingsTab
-                user={store.currentUser}
-                serverConnected={serverConnected}
-                onEditProfile={() => {
-                  if (!store.currentUser) return;
-                  closeAndResetModals();
-                  store.setSelectedProfileUser(store.currentUser, 'none');
-                  setEditProfileDisplayName(store.currentUser.displayName);
-                  setEditProfileAvatarBase64(null);
-                  setEditProfileAvatarColor(store.currentUser.avatarColor);
-                  setEditProfileAboutMe(store.currentUser.aboutMe || '');
-                  setIsEditingProfile(true);
-                  store.setModal('profile', true);
-                }}
                 onChangePassword={() => store.setModal('privacy', true)}
                 onDeleteAccount={() => {
                   setDeleteConfirmText('');

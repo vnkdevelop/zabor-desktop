@@ -128,9 +128,6 @@
       "hidePassword": "hide password"
     },
     "account": {
-      "editProfile": "profile",
-      "copyLogin": "copy login",
-      "loginCopied": "copied!",
       "security": "security",
       "passwordLabel": "password",
       "passwordDesc": "update your sign-in password",
@@ -283,6 +280,7 @@
     "loginCheckOffline": "availability will be checked on continue",
     "switchToLogin": "sign in",
     "accountNotFoundInline": "no account found with this login",
+    "registerLink": "sign up",
     "createWithLogin": "create account «{{login}}»",
     "passwordsMismatch": "passwords do not match",
     "passwordsMatch": "passwords match",

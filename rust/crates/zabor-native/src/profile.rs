@@ -10,8 +10,6 @@ use zeroize::Zeroizing;
 #[path = "profile_import.rs"]
 pub mod import;
 
-mod private_update_state;
-pub use private_update_state::PrivateUpdateState;
 pub mod private_import;
 
 const SESSION_JOURNAL: &str = ".session-commit.pending";

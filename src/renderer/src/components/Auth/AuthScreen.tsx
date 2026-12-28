@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { useTranslation } from 'react-i18next';
 import {
   ArrowLeft,
-  ArrowRight,
   ArrowsClockwise,
   Camera,
   Check,
@@ -117,6 +116,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [confirmTouched, setConfirmTouched] = useState(false);
   const [isVerifyingLogin, setIsVerifyingLogin] = useState(false);
   const [accountNotFoundFor, setAccountNotFoundFor] = useState<string | null>(null);
+  const [displayNameDirty, setDisplayNameDirty] = useState(false);
   const [fieldError, setFieldError] = useState<
     'login' | 'password' | 'confirm' | 'displayName' | 'captcha' | null
   >(null);
@@ -126,10 +126,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     message?: string;
   }>({ username: '', status: 'idle' });
 
-  const overlayRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
-  const errorRef = useRef<HTMLDivElement>(null);
+  const errorRef = useRef<HTMLParagraphElement>(null);
   const confirmInputRef = useRef<HTMLInputElement>(null);
   const displayNameInputRef = useRef<HTMLInputElement>(null);
   const prevStepRef = useRef<AuthStep | null>(null);
@@ -141,10 +140,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const activeTab: 'login' | 'register' = authStep === 'login' ? 'login' : 'register';
 
   useEffect(() => {
-    const overlay = overlayRef.current;
     const card = cardRef.current;
-    if (overlay) void play(overlay, { opacity: [0, 1], duration: DUR.base, ease: EASE });
-    if (card) void enter(card, { y: 14, scale: 0.97, duration: 380 });
+    if (card && !prefersReducedMotion()) void enter(card, { y: 12, scale: 0.98, duration: 280 });
   }, []);
 
   useLayoutEffect(() => {
@@ -153,7 +150,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     prevStepRef.current = authStep;
     if (prev === null || prev === authStep || !body) return;
     const order: AuthStep[] = ['login', 'register', 'setup'];
-    const dir = order.indexOf(authStep) > order.indexOf(prev) ? 18 : -18;
+    const dir = order.indexOf(authStep) > order.indexOf(prev) ? 16 : -16;
     if (prefersReducedMotion()) {
       utils.set(body, { translateX: 0, opacity: 1 });
       return;
@@ -165,7 +162,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const triggerShake = useCallback(() => {
     const card = cardRef.current;
     if (card && !prefersReducedMotion()) {
-      animate(card, { translateX: [0, -7, 7, -5, 5, 0], duration: 360, ease: EASE_OUT });
+      animate(card, { translateX: [0, -6, 6, -4, 4, 0], duration: 320, ease: EASE_OUT });
     }
   }, []);
 
@@ -174,13 +171,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     const prev = prevErrorRef.current;
     prevErrorRef.current = error;
     if (!error || error === prev) return;
-    if (el) {
-      if (prefersReducedMotion()) {
-        utils.set(el, { opacity: 1, translateY: 0 });
-      } else {
-        utils.set(el, { opacity: 0, translateY: -4 });
-        void play(el, { opacity: [0, 1], translateY: [-4, 0], duration: DUR.base, ease: EASE });
-      }
+    if (el && !prefersReducedMotion()) {
+      utils.set(el, { opacity: 0, translateY: -4 });
+      void play(el, { opacity: [0, 1], translateY: [-4, 0], duration: DUR.base, ease: EASE });
     }
     triggerShake();
   }, [error, triggerShake]);
@@ -225,7 +218,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         if (availabilityReqRef.current !== reqId) return;
         setLoginCheck({ username: login, status: 'offline' });
       }
-    }, 550);
+    }, 650);
 
     return () => {
       clearTimeout(timer);
@@ -273,7 +266,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       verifiedLoginRef.current = null;
     }
     setLogin(value);
-    if (accountNotFoundFor && accountNotFoundFor !== value) setAccountNotFoundFor(null);
+    if (accountNotFoundFor && accountNotFoundFor !== value) {
+      setAccountNotFoundFor(null);
+      if (fieldError === 'login') setFieldError(null);
+    }
     if (fieldError === 'login') setFieldError(null);
     if (error) setError('');
   };
@@ -315,7 +311,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     if (outcome === 'not_found') {
       setFieldError('login');
       setAccountNotFoundFor(login);
-      setError(t('auth.accountNotFoundInline', 'аккаунт с таким логином не найден'));
+      triggerShake();
     } else if (outcome === 'invalid_password') {
       setFieldError('password');
       passwordInputRef.current?.focus();
@@ -390,7 +386,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       }
     }
 
-    if (!displayName.trim()) {
+    if (!displayNameDirty || !displayName.trim()) {
       setDisplayName(login.slice(0, 20));
     }
     setCaptchaAnswer('');
@@ -449,10 +445,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     ? loginCheck.status
     : 'idle';
 
-  const registerStep1Blocked =
-    busy ||
-    currentLoginStatus === 'taken' ||
-    currentLoginStatus === 'checking';
+  const registerStep1Blocked = busy || currentLoginStatus === 'taken';
+  const showNotFoundInline = Boolean(accountNotFoundFor && accountNotFoundFor === login);
 
   const subtitle =
     authStep === 'login'
@@ -461,65 +455,52 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         ? t('auth.registerSubtitle', 'создание нового аккаунта')
         : t('auth.setupSubtitle', 'настройка профиля');
 
-  const loginInputBorderClass =
+  const loginFieldStateClass =
     fieldError === 'login' || (authStep === 'register' && currentLoginStatus === 'taken')
       ? 'glass-field-danger'
       : authStep === 'register' && currentLoginStatus === 'available'
-        ? 'shadow-[inset_0_0_0_1px_rgba(35,165,89,0.55)]'
-        : '';
+        ? 'glass-field-success'
+        : 'focus:ring-2 focus:ring-primary';
 
-  const passwordInputBorderClass =
+  const passwordFieldStateClass =
     fieldError === 'password' || (authStep === 'register' && passwordHasIllegalChars)
       ? 'glass-field-danger'
-      : '';
+      : 'focus:ring-2 focus:ring-primary';
 
-  const confirmInputBorderClass =
+  const confirmFieldStateClass =
     fieldError === 'confirm' || (authStep === 'register' && passwordsMismatch && confirmTouched)
       ? 'glass-field-danger'
       : authStep === 'register' && passwordsMatch
-        ? 'shadow-[inset_0_0_0_1px_rgba(35,165,89,0.55)]'
-        : '';
+        ? 'glass-field-success'
+        : 'focus:ring-2 focus:ring-primary';
 
   return (
-    <div
-      ref={overlayRef}
-      className="fixed inset-0 z-[100000] flex flex-col bg-appBg text-textMain select-none"
-      style={{ opacity: 0, willChange: 'opacity' }}
-    >
+    <div className="fixed inset-0 z-[100000] flex flex-col bg-appBg text-textMain select-none">
       <TitleBar />
-      <div className="relative flex-1 flex items-center justify-center p-4 overflow-y-auto">
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0"
-          style={{
-            background:
-              'radial-gradient(560px circle at 50% 42%, rgb(var(--z-primary) / 0.08), transparent 70%)',
-          }}
-        />
-
+      <div className="flex-1 flex items-center justify-center p-4 overflow-y-auto">
         <div
           ref={cardRef}
-          className="relative z-10 glass-modal w-[420px] max-w-[calc(100vw-2rem)] p-8 flex flex-col"
+          className="glass-modal w-[420px] max-w-[calc(100vw-2rem)] p-8 flex flex-col"
         >
           <div className="mb-6">
-            {authStep === 'setup' ? (
+            {authStep === 'setup' && (
               <div className="flex items-center justify-between mb-4">
                 <button
                   type="button"
                   onClick={handleBackToCredentials}
                   disabled={busy}
-                  className="inline-flex items-center gap-1.5 text-xs font-bold text-textMuted hover:text-white transition-colors duration-150 disabled:opacity-40"
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-textMuted hover:text-white transition-colors duration-150 disabled:opacity-40"
                 >
-                  <ArrowLeft weight="bold" size={14} />
+                  <ArrowLeft weight="bold" size={14} aria-hidden="true" />
                   <span>{t('auth.back', 'назад')}</span>
                 </button>
-                <span className="text-xs font-medium text-textMuted tabular-nums">
+                <span className="text-xs font-normal text-textMuted tabular-nums">
                   {t('auth.stepIndicator', { current: 2, total: 2 })}
                 </span>
               </div>
-            ) : null}
+            )}
 
-            <h1 className="text-[32px] font-black text-center tracking-[0.06em] text-white leading-none">
+            <h1 className="text-[32px] font-black text-center tracking-[0.04em] text-white leading-none">
               zabor
             </h1>
             <p className="text-sm text-textMuted text-center mt-2">{subtitle}</p>
@@ -528,11 +509,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           {authStep !== 'setup' && (
             <div
               role="tablist"
-              className="relative grid grid-cols-2 p-1 rounded-xl bg-black/35 border border-white/[0.07] mb-6"
+              className="relative grid grid-cols-2 p-1 rounded-xl bg-black/35 shadow-[inset_0_0_0_1px_var(--z-hair)] mb-6"
             >
               <div
                 aria-hidden="true"
-                className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-[9px] bg-primary/90 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
+                className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-lg bg-primary/90 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
                 style={{
                   transform: activeTab === 'register' ? 'translate3d(100%, 0, 0)' : 'translate3d(0, 0, 0)',
                 }}
@@ -543,7 +524,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 aria-selected={activeTab === 'login'}
                 disabled={busy}
                 onClick={() => switchMode('login')}
-                className={`relative z-10 py-2 text-sm font-bold rounded-[9px] transition-colors duration-150 ${
+                className={`relative z-10 h-9 text-sm font-medium rounded-lg transition-colors duration-150 ${
                   activeTab === 'login' ? 'text-white' : 'text-textMuted hover:text-white'
                 }`}
               >
@@ -555,7 +536,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 aria-selected={activeTab === 'register'}
                 disabled={busy}
                 onClick={() => switchMode('register')}
-                className={`relative z-10 py-2 text-sm font-bold rounded-[9px] transition-colors duration-150 ${
+                className={`relative z-10 h-9 text-sm font-medium rounded-lg transition-colors duration-150 ${
                   activeTab === 'register' ? 'text-white' : 'text-textMuted hover:text-white'
                 }`}
               >
@@ -567,10 +548,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           <div ref={bodyRef} className="flex flex-col">
             {authStep === 'login' && (
               <div className="flex flex-col">
-                <label className="text-xs font-bold text-textMuted mb-1.5 tracking-wider">
+                <label htmlFor="auth-login" className="text-xs font-medium text-textMuted mb-2">
                   {t('auth.login')}
                 </label>
                 <input
+                  id="auth-login"
                   ref={loginInputRef}
                   type="text"
                   autoComplete="username"
@@ -581,14 +563,34 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   maxLength={25}
                   placeholder={t('auth.loginPlaceholder', 'введите логин')}
                   aria-invalid={fieldError === 'login'}
-                  className={`glass-field text-white placeholder:text-textMuted/50 rounded-xl p-3 mb-4 outline-none focus:ring-2 focus:ring-primary disabled:opacity-60 disabled:cursor-not-allowed transition-colors duration-150 ${loginInputBorderClass}`}
+                  className={`h-12 glass-field text-white placeholder:text-textMuted/70 rounded-xl px-3 outline-none disabled:opacity-60 disabled:cursor-not-allowed transition-colors duration-150 ${loginFieldStateClass}`}
                 />
+                <div
+                  aria-live="polite"
+                  className="min-h-[20px] mt-1.5 mb-3 flex flex-col items-start gap-0.5"
+                >
+                  {showNotFoundInline ? (
+                    <>
+                      <span className="text-xs text-[rgb(var(--z-danger-text))] font-normal leading-tight">
+                        {t('auth.accountNotFoundInline', 'аккаунт с таким логином не найден')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => switchMode('register')}
+                        className="text-xs font-normal text-textMuted hover:text-primaryText underline underline-offset-2 decoration-white/20 hover:decoration-primaryText/60 transition-colors duration-150 leading-tight"
+                      >
+                        {t('auth.registerLink', 'зарегистрироваться')}
+                      </button>
+                    </>
+                  ) : null}
+                </div>
 
-                <label className="text-xs font-bold text-textMuted mb-1.5 tracking-wider">
+                <label htmlFor="auth-password" className="text-xs font-medium text-textMuted mb-2">
                   {t('auth.password')}
                 </label>
                 <div className="relative mb-5">
                   <input
+                    id="auth-password"
                     ref={passwordInputRef}
                     type={showPassword ? 'text' : 'password'}
                     autoComplete="current-password"
@@ -599,12 +601,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     maxLength={25}
                     placeholder={t('auth.passwordPlaceholder', 'введите пароль')}
                     aria-invalid={fieldError === 'password'}
-                    className={`w-full glass-field text-white placeholder:text-textMuted/50 rounded-xl p-3 pr-11 outline-none focus:ring-2 focus:ring-primary disabled:opacity-60 disabled:cursor-not-allowed transition-colors duration-150 ${passwordInputBorderClass}`}
+                    className={`w-full h-12 glass-field text-white placeholder:text-textMuted/70 rounded-xl px-3 pr-11 outline-none disabled:opacity-60 disabled:cursor-not-allowed transition-colors duration-150 ${passwordFieldStateClass}`}
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword(!showPassword)}
                     disabled={busy}
+                    aria-label={
+                      showPassword
+                        ? t('settings.privacy.hidePassword', 'скрыть пароль')
+                        : t('settings.privacy.showPassword', 'показать пароль')
+                    }
                     title={
                       showPassword
                         ? t('settings.privacy.hidePassword', 'скрыть пароль')
@@ -612,37 +619,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     }
                     className="absolute right-2.5 top-2.5 p-1 rounded-lg text-textMuted hover:text-white hover:bg-white/[0.06] transition-colors duration-150 disabled:opacity-40"
                   >
-                    {showPassword ? <EyeSlash weight="bold" size={20} /> : <Eye weight="bold" size={20} />}
+                    {showPassword ? <EyeSlash weight="regular" size={20} /> : <Eye weight="regular" size={20} />}
                   </button>
                 </div>
 
                 {error && (
-                  <div
+                  <p
                     ref={errorRef}
                     role="alert"
-                    className="mb-4 rounded-xl px-3.5 py-2.5 bg-danger/10 border border-danger/25 text-center"
+                    className="text-[rgb(var(--z-danger-text))] text-sm font-medium text-center mb-4"
                   >
-                    <p className="text-danger text-sm font-medium">{error}</p>
-                    {accountNotFoundFor && accountNotFoundFor === login && (
-                      <button
-                        type="button"
-                        onClick={() => switchMode('register', 'available')}
-                        className="mt-2 inline-flex items-center gap-1.5 text-xs font-bold text-primaryText hover:text-white transition-colors duration-150"
-                      >
-                        <span>
-                          {t('auth.createWithLogin', { login: accountNotFoundFor })}
-                        </span>
-                        <ArrowRight weight="bold" size={13} />
-                      </button>
-                    )}
-                  </div>
+                    {error}
+                  </p>
                 )}
 
                 <button
                   type="button"
                   onClick={() => void submitLogin()}
                   disabled={busy}
-                  className="w-full bg-primary/90 hover:bg-primaryHover active:bg-primaryActive text-white font-bold py-3 rounded-xl disabled:opacity-50 active:scale-[0.98] transition-colors duration-150"
+                  className="w-full h-12 bg-primary/90 hover:bg-primaryHover active:bg-primaryActive text-white font-medium rounded-xl disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.98] transition-colors duration-150"
                 >
                   {isLoading ? t('auth.signingIn', 'входим...') : t('auth.signIn', 'войти')}
                 </button>
@@ -651,14 +646,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
             {authStep === 'register' && (
               <div className="flex flex-col">
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-bold text-textMuted tracking-wider">
+                <div className="flex items-center justify-between mb-2">
+                  <label htmlFor="auth-reg-login" className="text-xs font-medium text-textMuted">
                     {t('auth.login')}
                   </label>
-                  <span className="text-xs text-textMuted/70 tabular-nums">{login.length}/25</span>
+                  <span className="text-xs text-textMuted/80 tabular-nums">{login.length}/25</span>
                 </div>
                 <div className="relative">
                   <input
+                    id="auth-reg-login"
                     ref={loginInputRef}
                     type="text"
                     autoComplete="username"
@@ -670,24 +666,24 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     maxLength={25}
                     placeholder={t('auth.loginPlaceholder', 'введите логин')}
                     aria-invalid={fieldError === 'login' || currentLoginStatus === 'taken'}
-                    className={`w-full glass-field text-white placeholder:text-textMuted/50 rounded-xl p-3 pr-10 outline-none focus:ring-2 focus:ring-primary disabled:opacity-60 disabled:cursor-not-allowed transition-colors duration-150 ${loginInputBorderClass}`}
+                    className={`w-full h-12 glass-field text-white placeholder:text-textMuted/70 rounded-xl px-3 pr-10 outline-none disabled:opacity-60 disabled:cursor-not-allowed transition-colors duration-150 ${loginFieldStateClass}`}
                   />
                   <div className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 flex items-center justify-center">
                     {currentLoginStatus === 'checking' && (
                       <span className="w-4 h-4 border-2 border-primary border-t-transparent rounded-full animate-spin" />
                     )}
                     {currentLoginStatus === 'available' && (
-                      <Check weight="bold" size={16} className="text-success" />
+                      <Check weight="bold" size={16} className="text-success" aria-hidden="true" />
                     )}
                     {currentLoginStatus === 'taken' && (
-                      <X weight="bold" size={16} className="text-danger" />
+                      <X weight="bold" size={16} className="text-[rgb(var(--z-danger-text))]" aria-hidden="true" />
                     )}
                   </div>
                 </div>
 
                 <div
                   aria-live="polite"
-                  className="min-h-[22px] mt-1.5 mb-3 flex items-center justify-between gap-2"
+                  className="min-h-[20px] mt-1.5 mb-3 flex items-center justify-between gap-2"
                 >
                   {currentLoginStatus === 'checking' ? (
                     <span className="text-xs text-textMuted">
@@ -699,16 +695,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     </span>
                   ) : currentLoginStatus === 'taken' ? (
                     <>
-                      <span className="text-xs text-danger font-medium">
+                      <span className="text-xs text-[rgb(var(--z-danger-text))] font-medium">
                         {t('auth.loginTaken', 'логин уже занят')}
                       </span>
                       <button
                         type="button"
                         onClick={() => switchMode('login')}
-                        className="inline-flex items-center gap-1 text-xs font-bold text-primaryText hover:text-white transition-colors duration-150 shrink-0"
+                        className="text-xs font-medium text-primaryText hover:text-white transition-colors duration-150 shrink-0"
                       >
-                        <span>{t('auth.switchToLogin', 'войти')}</span>
-                        <ArrowRight weight="bold" size={12} />
+                        {t('auth.switchToLogin', 'войти')}
                       </button>
                     </>
                   ) : currentLoginStatus === 'throttled' ? (
@@ -720,22 +715,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       {t('auth.loginCheckOffline', 'проверим доступность при продолжении')}
                     </span>
                   ) : currentLoginStatus === 'invalid' && (loginHasIllegalChars || loginTouched) ? (
-                    <span className="text-xs text-danger font-medium">{loginCheck.message}</span>
+                    <span className="text-xs text-[rgb(var(--z-danger-text))] font-medium">
+                      {loginCheck.message}
+                    </span>
                   ) : (
-                    <span className="text-xs text-textMuted/75">
+                    <span className="text-xs text-textMuted/80">
                       {t('auth.loginRules', 'от 4 до 25 символов, латиница и цифры')}
                     </span>
                   )}
                 </div>
 
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-bold text-textMuted tracking-wider">
+                <div className="flex items-center justify-between mb-2">
+                  <label htmlFor="auth-reg-password" className="text-xs font-medium text-textMuted">
                     {t('auth.password')}
                   </label>
-                  <span className="text-xs text-textMuted/70 tabular-nums">{password.length}/25</span>
+                  <span className="text-xs text-textMuted/80 tabular-nums">{password.length}/25</span>
                 </div>
                 <div className="relative">
                   <input
+                    id="auth-reg-password"
                     ref={passwordInputRef}
                     type={showPassword ? 'text' : 'password'}
                     autoComplete="new-password"
@@ -747,12 +745,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     maxLength={25}
                     placeholder={t('auth.passwordPlaceholder', 'введите пароль')}
                     aria-invalid={fieldError === 'password'}
-                    className={`w-full glass-field text-white placeholder:text-textMuted/50 rounded-xl p-3 pr-11 outline-none focus:ring-2 focus:ring-primary disabled:opacity-60 disabled:cursor-not-allowed transition-colors duration-150 ${passwordInputBorderClass}`}
+                    className={`w-full h-12 glass-field text-white placeholder:text-textMuted/70 rounded-xl px-3 pr-11 outline-none disabled:opacity-60 disabled:cursor-not-allowed transition-colors duration-150 ${passwordFieldStateClass}`}
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword(!showPassword)}
                     disabled={busy}
+                    aria-label={
+                      showPassword
+                        ? t('settings.privacy.hidePassword', 'скрыть пароль')
+                        : t('settings.privacy.showPassword', 'показать пароль')
+                    }
                     title={
                       showPassword
                         ? t('settings.privacy.hidePassword', 'скрыть пароль')
@@ -760,25 +763,28 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     }
                     className="absolute right-2.5 top-2.5 p-1 rounded-lg text-textMuted hover:text-white hover:bg-white/[0.06] transition-colors duration-150 disabled:opacity-40"
                   >
-                    {showPassword ? <EyeSlash weight="bold" size={20} /> : <Eye weight="bold" size={20} />}
+                    {showPassword ? <EyeSlash weight="regular" size={20} /> : <Eye weight="regular" size={20} />}
                   </button>
                 </div>
 
                 <div className="min-h-[20px] mt-1.5 mb-3">
                   {passwordValidation && (passwordHasIllegalChars || passwordTouched) ? (
-                    <span className="text-xs text-danger font-medium">{passwordValidation}</span>
+                    <span className="text-xs text-[rgb(var(--z-danger-text))] font-medium">
+                      {passwordValidation}
+                    </span>
                   ) : (
-                    <span className="text-xs text-textMuted/75">
+                    <span className="text-xs text-textMuted/80">
                       {t('auth.passwordRules', 'от 4 до 25 символов, латиница и цифры')}
                     </span>
                   )}
                 </div>
 
-                <label className="text-xs font-bold text-textMuted mb-1.5 tracking-wider">
+                <label htmlFor="auth-reg-confirm" className="text-xs font-medium text-textMuted mb-2">
                   {t('auth.confirmPassword', 'повторите пароль')}
                 </label>
                 <div className="relative">
                   <input
+                    id="auth-reg-confirm"
                     ref={confirmInputRef}
                     type={showPassword ? 'text' : 'password'}
                     autoComplete="new-password"
@@ -790,19 +796,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     maxLength={25}
                     placeholder={t('auth.confirmPasswordPlaceholder', 'повторите пароль')}
                     aria-invalid={fieldError === 'confirm'}
-                    className={`w-full glass-field text-white placeholder:text-textMuted/50 rounded-xl p-3 pr-10 outline-none focus:ring-2 focus:ring-primary disabled:opacity-60 disabled:cursor-not-allowed transition-colors duration-150 ${confirmInputBorderClass}`}
+                    className={`w-full h-12 glass-field text-white placeholder:text-textMuted/70 rounded-xl px-3 pr-10 outline-none disabled:opacity-60 disabled:cursor-not-allowed transition-colors duration-150 ${confirmFieldStateClass}`}
                   />
                   <div className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 flex items-center justify-center">
-                    {passwordsMatch && <Check weight="bold" size={16} className="text-success" />}
+                    {passwordsMatch && (
+                      <Check weight="bold" size={16} className="text-success" aria-hidden="true" />
+                    )}
                     {passwordsMismatch && confirmTouched && (
-                      <X weight="bold" size={16} className="text-danger" />
+                      <X weight="bold" size={16} className="text-[rgb(var(--z-danger-text))]" aria-hidden="true" />
                     )}
                   </div>
                 </div>
 
                 <div className="min-h-[20px] mt-1.5 mb-4">
                   {passwordsMismatch && confirmTouched ? (
-                    <span className="text-xs text-danger font-medium">
+                    <span className="text-xs text-[rgb(var(--z-danger-text))] font-medium">
                       {t('auth.passwordsMismatch', 'пароли не совпадают')}
                     </span>
                   ) : passwordsMatch ? (
@@ -813,20 +821,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 </div>
 
                 {error && (
-                  <div
+                  <p
                     ref={errorRef}
                     role="alert"
-                    className="mb-4 rounded-xl px-3.5 py-2.5 bg-danger/10 border border-danger/25 text-center"
+                    className="text-[rgb(var(--z-danger-text))] text-sm font-medium text-center mb-4"
                   >
-                    <p className="text-danger text-sm font-medium">{error}</p>
-                  </div>
+                    {error}
+                  </p>
                 )}
 
                 <button
                   type="button"
                   onClick={() => void submitRegisterStep1()}
                   disabled={registerStep1Blocked}
-                  className="w-full bg-primary/90 hover:bg-primaryHover active:bg-primaryActive text-white font-bold py-3 rounded-xl disabled:opacity-45 disabled:cursor-not-allowed active:scale-[0.98] transition-colors duration-150"
+                  className="w-full h-12 bg-primary/90 hover:bg-primaryHover active:bg-primaryActive text-white font-medium rounded-xl disabled:opacity-45 disabled:cursor-not-allowed active:scale-[0.98] transition-colors duration-150"
                 >
                   {isVerifyingLogin
                     ? t('auth.checking', 'проверка...')
@@ -837,11 +845,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
             {authStep === 'setup' && (
               <div className="flex flex-col">
-                <div className="flex flex-col items-center mb-5">
-                  <div className="relative mb-3">
+                <div className="flex flex-col items-center mb-6">
+                  <div className="relative mb-4">
                     <label
                       title={t('auth.uploadAvatar', 'загрузить аватар')}
-                      className="w-[88px] h-[88px] rounded-full flex items-center justify-center cursor-pointer relative overflow-hidden group border border-white/[0.12]"
+                      className="w-[88px] h-[88px] rounded-full flex items-center justify-center cursor-pointer relative overflow-hidden group shadow-[inset_0_0_0_1px_var(--z-hair-top)]"
                     >
                       {avatarBase64 ? (
                         <AvatarImg src={avatarBase64} size={88} bgColor={avatarColor} />
@@ -850,11 +858,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                           className="w-full h-full rounded-full flex items-center justify-center transition-colors duration-200"
                           style={{ backgroundColor: avatarColor }}
                         >
-                          <Camera weight="bold" size={28} className="text-white" />
+                          <Camera weight="regular" size={28} className="text-white" aria-hidden="true" />
                         </div>
                       )}
                       <div className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex items-center justify-center">
-                        <Camera weight="bold" size={24} className="text-white" />
+                        <Camera weight="regular" size={24} className="text-white" aria-hidden="true" />
                       </div>
                       <input
                         type="file"
@@ -869,9 +877,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         onClick={() => setAvatarBase64(null)}
                         title={t('auth.removeAvatar', 'убрать аватар')}
                         aria-label={t('auth.removeAvatar', 'убрать аватар')}
-                        className="absolute -top-0.5 -right-0.5 w-6 h-6 rounded-full bg-surface hover:bg-danger text-white border border-white/[0.14] flex items-center justify-center transition-colors duration-150"
+                        className="absolute -top-0.5 -right-0.5 w-6 h-6 rounded-full bg-surface hover:bg-danger text-white shadow-[inset_0_0_0_1px_var(--z-hair-top)] flex items-center justify-center transition-colors duration-150"
                       >
-                        <X weight="bold" size={12} />
+                        <X weight="bold" size={12} aria-hidden="true" />
                       </button>
                     )}
                   </div>
@@ -879,7 +887,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   <div
                     role="radiogroup"
                     aria-label={t('auth.avatarColor', 'цвет профиля')}
-                    className="flex items-center gap-2"
+                    className="flex items-center gap-3"
                   >
                     {AVATAR_SWATCHES.map(color => {
                       const selected = avatarColor.toLowerCase() === color.toLowerCase();
@@ -890,10 +898,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                           role="radio"
                           aria-checked={selected}
                           onClick={() => setAvatarColor(color)}
-                          className={`w-5 h-5 rounded-full transition-transform duration-150 ${
+                          className={`w-5 h-5 rounded-full transition-opacity duration-150 ${
                             selected
-                              ? 'scale-110 ring-2 ring-white ring-offset-2 ring-offset-[#1a1a1d]'
-                              : 'opacity-70 hover:opacity-100 hover:scale-105'
+                              ? 'ring-2 ring-white ring-offset-2 ring-offset-panelBg'
+                              : 'opacity-70 hover:opacity-100'
                           }`}
                           style={{ backgroundColor: color }}
                         />
@@ -902,19 +910,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-bold text-textMuted tracking-wider">
+                <div className="flex items-center justify-between mb-2">
+                  <label htmlFor="auth-display-name" className="text-xs font-medium text-textMuted">
                     {t('auth.displayName')}
                   </label>
-                  <span className="text-xs text-textMuted/70 tabular-nums">
+                  <span className="text-xs text-textMuted/80 tabular-nums">
                     {displayName.length}/20
                   </span>
                 </div>
                 <input
+                  id="auth-display-name"
                   ref={displayNameInputRef}
                   type="text"
                   value={displayName}
                   onChange={e => {
+                    setDisplayNameDirty(true);
                     setDisplayName(e.target.value);
                     if (fieldError === 'displayName') setFieldError(null);
                     if (error) setError('');
@@ -924,16 +934,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   maxLength={20}
                   placeholder={t('auth.max20chars')}
                   aria-invalid={fieldError === 'displayName'}
-                  className={`glass-field text-white placeholder:text-textMuted/50 rounded-xl p-3 mb-4 outline-none focus:ring-2 focus:ring-primary disabled:opacity-60 disabled:cursor-not-allowed transition-colors duration-150 ${
-                    fieldError === 'displayName' ? 'glass-field-danger' : ''
+                  className={`h-12 glass-field text-white placeholder:text-textMuted/70 rounded-xl px-3 mb-4 outline-none disabled:opacity-60 disabled:cursor-not-allowed transition-colors duration-150 ${
+                    fieldError === 'displayName' ? 'glass-field-danger' : 'focus:ring-2 focus:ring-primary'
                   }`}
                 />
 
-                <label className="text-xs font-bold text-textMuted mb-1.5 tracking-wider">
+                <label htmlFor="auth-captcha" className="text-xs font-medium text-textMuted mb-2">
                   {t('auth.captcha')}
                 </label>
-                <div className="flex gap-2 items-center mb-5 w-full">
+                <div className="flex gap-2 items-center mb-6 w-full">
                   <input
+                    id="auth-captcha"
                     type="text"
                     value={captchaAnswer}
                     onChange={e => {
@@ -946,8 +957,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     placeholder={t('auth.captchaPlaceholder')}
                     onKeyDown={e => e.key === 'Enter' && void submitRegisterStep2()}
                     aria-invalid={fieldError === 'captcha'}
-                    className={`glass-field flex-1 min-w-0 text-white placeholder:text-textMuted/50 rounded-xl h-[52px] px-3 outline-none focus:ring-2 focus:ring-primary tracking-widest text-center uppercase font-mono font-bold text-base disabled:opacity-60 disabled:cursor-not-allowed transition-colors duration-150 ${
-                      fieldError === 'captcha' ? 'glass-field-danger' : ''
+                    className={`glass-field flex-1 min-w-0 text-white placeholder:text-textMuted/70 placeholder:normal-case placeholder:tracking-normal placeholder:font-sans placeholder:font-normal rounded-xl h-12 px-3 outline-none tracking-widest text-center font-mono font-semibold text-base disabled:opacity-60 disabled:cursor-not-allowed transition-colors duration-150 ${
+                      fieldError === 'captcha' ? 'glass-field-danger' : 'focus:ring-2 focus:ring-primary'
                     }`}
                   />
                   <button
@@ -955,7 +966,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     onClick={!isCaptchaLoading && !busy ? fetchCaptcha : undefined}
                     disabled={isCaptchaLoading || busy}
                     title={t('auth.refreshCaptcha')}
-                    className="w-[154px] h-[52px] px-2.5 rounded-xl bg-surface/60 hover:bg-surfaceHover/80 border border-white/[0.07] border-t-white/[0.14] flex items-center justify-between cursor-pointer select-none active:scale-[0.98] transition-transform duration-150 shrink-0 group disabled:opacity-60"
+                    aria-label={t('auth.refreshCaptcha')}
+                    className="w-[154px] h-12 px-2.5 rounded-xl bg-surface/60 hover:bg-surfaceHover/80 shadow-[inset_0_0_0_1px_var(--z-hair)] flex items-center justify-between cursor-pointer select-none active:scale-[0.98] transition-colors duration-150 shrink-0 group disabled:opacity-60 disabled:cursor-not-allowed"
                   >
                     <div className="w-[112px] h-9 flex items-center justify-center shrink-0 overflow-hidden">
                       {captchaData?.imageBase64 ? (
@@ -975,8 +987,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       )}
                     </div>
                     <ArrowsClockwise
-                      weight="bold"
+                      weight="regular"
                       size={16}
+                      aria-hidden="true"
                       className={`text-textMuted group-hover:text-white transition-colors duration-150 shrink-0 ${
                         isCaptchaLoading ? 'animate-spin text-primary' : ''
                       }`}
@@ -985,20 +998,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 </div>
 
                 {error && (
-                  <div
+                  <p
                     ref={errorRef}
                     role="alert"
-                    className="mb-4 rounded-xl px-3.5 py-2.5 bg-danger/10 border border-danger/25 text-center"
+                    className="text-[rgb(var(--z-danger-text))] text-sm font-medium text-center mb-4"
                   >
-                    <p className="text-danger text-sm font-medium">{error}</p>
-                  </div>
+                    {error}
+                  </p>
                 )}
 
                 <button
                   type="button"
                   onClick={() => void submitRegisterStep2()}
                   disabled={busy}
-                  className="w-full bg-primary/90 hover:bg-primaryHover active:bg-primaryActive text-white font-bold py-3 rounded-xl disabled:opacity-50 active:scale-[0.98] transition-colors duration-150"
+                  className="w-full h-12 bg-primary/90 hover:bg-primaryHover active:bg-primaryActive text-white font-medium rounded-xl disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.98] transition-colors duration-150"
                 >
                   {isLoading
                     ? t('auth.creating')

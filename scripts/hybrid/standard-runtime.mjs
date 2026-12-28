@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { inspectPe } from './private-pe.mjs';
-import { noReparseChain, sha256 } from './private-package.mjs';
+import { inspectPe } from './hybrid-pe.mjs';
+import { noReparseChain, sha256 } from './hybrid-package.mjs';
 
 export const runtimeVersion = '14.51.36247.0';
 export const runtimePins = Object.freeze({

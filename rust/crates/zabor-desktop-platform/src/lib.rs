@@ -26,6 +26,5 @@ pub mod install_pe;
 pub mod install_loader;
 #[cfg(windows)]
 pub mod install_transaction;
-#[cfg(windows)]
-pub mod private_activation;
+pub mod udp;
 pub mod external_url;

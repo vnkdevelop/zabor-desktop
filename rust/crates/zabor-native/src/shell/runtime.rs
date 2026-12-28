@@ -111,13 +111,9 @@ impl Application {
         admission_version: &str,
     ) -> Result<Self, ApplicationError> {
         if admission_version != crate::release::TARGET_BETA_VERSION
-            && crate::private_update::private_version(admission_version).is_none()
             && !(cfg!(feature = "hybrid-standard") && crate::release::hybrid_version(admission_version)) { return Err(ApplicationError::Endpoint); }
         tokio::runtime::Handle::try_current().map_err(|_| ApplicationError::Runtime)?;
         crate::hub::validate_endpoint(&server).map_err(|_| ApplicationError::Endpoint)?;
-        if !cfg!(debug_assertions) && crate::private_update::private_version(admission_version).is_some() {
-            crate::attestation::Attestation::from_private_local(admission_version).map_err(|_| ApplicationError::Endpoint)?;
-        }
         if dialogs.as_ref().is_some_and(|owner| !owner.current()) {
             return Err(ApplicationError::FileDialogs);
         }

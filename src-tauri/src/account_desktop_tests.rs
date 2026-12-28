@@ -155,7 +155,7 @@ async fn dropped_account_bridge_keeps_desktop_profile_locks_until_exact_original
     drop(bridge); drop(persistent);
     assert!(!owner.current());
     assert!(matches!(owner.persist_durable(PreferenceChange::MinimizeToTray(false)).await, Err(DesktopError::Stale)));
-    assert!(matches!(crate::persistent_profile::Ownership::open(&native, &webview), Err(crate::private_startup::Error::ProfileLocked)));
+    assert!(matches!(crate::persistent_profile::Ownership::open(&native, &webview), Err(crate::hybrid_startup::Error::ProfileLocked)));
     assert!(matches!(owner.shutdown().await, Err(DesktopError::Stale)));
     session.cleanup.get().unwrap().wait().await.unwrap();
     assert_eq!(std::fs::read(profile.root().join("session.enc")).unwrap(), credentials);

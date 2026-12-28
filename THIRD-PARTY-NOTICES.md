@@ -1,6 +1,6 @@
 # Third-party notices
 
-Updated: 2026-12-26.
+Updated: 2026-12-28.
 
 ZABOR Desktop is distributed under GPL-3.0-only. It redistributes the third-party
 components listed below. Their own licence terms apply to them.
@@ -44,14 +44,14 @@ browser networking/storage/media ядра исключены build-adapter ги�
 EXE остаётся непринятым development-артефактом, не поставкой WebView2 runtime, полным
 production inventory или NSIS. Исторические записи ниже относятся к своим этапам.
 
-### Дополнение лицензий private-гибрида / Private hybrid licence supplement
+### Дополнение лицензий гибрида / Hybrid licence supplement
 
 `licenses/hybrid/supplements.json` сохраняет отсутствовавший в опубликованных crates
 MIT-текст для `webview2-com` 0.39.1, `webview2-com-sys` 0.39.1 и
 `webview2-com-macros` 0.8.1 (Copyright (c) 2021 Bill Avery). Два файла получены
 с точных опубликованных ревизий `wravery/webview2-rs`; их исходный Git blob,
 размер, SHA-256 и Cargo.lock checksums закреплены в supplement. Offline-проверка
-`scripts/hybrid/private-license-check.py --cargo-cache <registry-cache>` сверяет
+`scripts/hybrid/hybrid-license-check.py --cargo-cache <registry-cache>` сверяет
 тексты и VCS/лицензионные метаданные с checksummed архивами crates. Это частичное
 закрытие текстов лицензий, не юридическое одобрение, полный dependency payload,
 приёмка клиента или поставка Microsoft WebView2 Runtime. Состав зависимостей,
@@ -62,7 +62,7 @@ MIT-текст для `webview2-com` 0.39.1, `webview2-com-sys` 0.39.1 и
 crates (Copyright (c) 2021 Bill Avery). The two files come from their exact published
 `wravery/webview2-rs` revisions; their original Git blob, size, SHA-256 and Cargo.lock
 checksums are pinned in the supplement. The offline
-`scripts/hybrid/private-license-check.py --cargo-cache <registry-cache>` check verifies
+`scripts/hybrid/hybrid-license-check.py --cargo-cache <registry-cache>` check verifies
 the texts and VCS/licence metadata against checksummed crate archives. This is partial
 licence-text closure, not legal approval, a complete dependency payload, client
 acceptance or redistribution of Microsoft WebView2 Runtime. Dependency composition,
@@ -87,7 +87,7 @@ pinned; the source notice, VCS and licence metadata are checked offline.
 встроенный WASM `git-commit-id=8f0278c77b`. LICENSE получен из публичной копии
 репозитория `raymondxyang/onnxruntime`, не с недоступного исходного endpoint.
 Размер, SHA-256 и Git blob текста закреплены; offline-проверка
-`scripts/hybrid/private-npm-license-check.py --npm-cache <npm-cache/_cacache>`
+`scripts/hybrid/hybrid-npm-license-check.py --npm-cache <npm-cache/_cacache>`
 сверяет package-lock SHA-512, архивные metadata, source notices и WASM-ревизию
 без распаковки. Лицензия native ONNX 1.31.1 не подставлена. Для `guid-typescript`
 1.0.9 (в опубликованном npm-архиве файл `LICENSE` отсутствует;
@@ -97,7 +97,7 @@ SPDX `ISC.txt` (`v3.25.0`). Для `WebView2Loader.dll` 1.0.3800.47 (Microsoft
 Corporation, поставляемой через `webview2-com-sys` 0.39.1) закреплён дословный
 `LICENSE.txt` (BSD-3-Clause) из пакета NuGet `Microsoft.Web.WebView2` 1.0.3800.47,
 чей `runtimes/win-x64/native/WebView2Loader.dll` совпадает побайтно. Это не
-юридическое одобрение, а закрытие текстов и provenance для сборки private-гибрида;
+юридическое одобрение, а закрытие текстов и provenance для сборки гибрида;
 лицензия GPL-3.0-only, исключение переупаковки Microsoft WebView2 Runtime и права на
 Знаки остаются без изменений.
 
@@ -108,7 +108,7 @@ npm archives through verbatim source notices in `lib/env.ts` and `lib/index.ts`,
 their Git blobs and the embedded WASM `git-commit-id=8f0278c77b`. The LICENSE
 comes from the public `raymondxyang/onnxruntime` repository copy, not the
 unavailable original endpoint. Its size, SHA-256 and Git blob are pinned; the
-offline `scripts/hybrid/private-npm-license-check.py --npm-cache <npm-cache/_cacache>`
+offline `scripts/hybrid/hybrid-npm-license-check.py --npm-cache <npm-cache/_cacache>`
 check verifies package-lock SHA-512, archive metadata, source notices and WASM
 revision without extraction. The native ONNX 1.31.1 licence is not substituted.
 For `guid-typescript` 1.0.9 (the published npm tarball has no upstream `LICENSE` file;
@@ -118,7 +118,7 @@ SPDX `ISC.txt` (`v3.25.0`). For `WebView2Loader.dll` 1.0.3800.47 (Microsoft
 Corporation, shipped via `webview2-com-sys` 0.39.1), the verbatim `LICENSE.txt`
 (BSD-3-Clause) is pinned from the `Microsoft.Web.WebView2` 1.0.3800.47 NuGet package
 whose `runtimes/win-x64/native/WebView2Loader.dll` matches byte-for-byte. This is
-licence-text and provenance closure for the private hybrid bundle, not legal
+licence-text and provenance closure for the hybrid bundle, not legal
 approval; the GPL-3.0-only product licence, non-redistribution of Microsoft WebView2
 Runtime and rights to the Marks remain unchanged.
 

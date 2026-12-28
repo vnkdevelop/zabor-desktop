@@ -49,49 +49,49 @@ export class PrototypeOperationError extends Error {
   }
 }
 
-export interface PrivateRuntimeInfo extends PlatformInfo {
+export interface HybridRuntimeInfo extends PlatformInfo {
   protocol: 1;
-  mode: 'private-native' | 'hybrid-native';
+  mode: 'hybrid-native';
   runtimeInfo: {
-    kind: 'private-native' | 'hybrid-native';
+    kind: 'hybrid-native';
     startup: 'native-session-resume';
-    profileNamespace: 'zabor-desktop-hybrid-private' | 'zabor-desktop-hybrid';
+    profileNamespace: 'zabor-desktop-hybrid';
     credentialStorage: 'native-only';
   };
 }
 
-export function privateRuntimeInfo(value: unknown): PrivateRuntimeInfo {
+export function hybridRuntimeInfo(value: unknown): HybridRuntimeInfo {
   const record = (input: unknown): input is Record<string, unknown> => !!input && typeof input === 'object' && !Array.isArray(input);
-  if (!record(value) || value.protocol !== 1 || !['private-native', 'hybrid-native'].includes(value.mode as string)
+  if (!record(value) || value.protocol !== 1 || value.mode !== 'hybrid-native'
     || typeof value.version !== 'string' || !value.version || value.version.length > 128 || /[\x00-\x1f\x7f]/.test(value.version)
     || typeof value.maximized !== 'boolean' || typeof value.minimized !== 'boolean'
-    || Object.keys(value).some(key => !['protocol', 'mode', 'version', 'maximized', 'minimized', 'runtimeInfo', 'desktop'].includes(key))) throw new Error('private-native-runtime-contract-invalid');
+    || Object.keys(value).some(key => !['protocol', 'mode', 'version', 'maximized', 'minimized', 'runtimeInfo', 'desktop'].includes(key))) throw new Error('hybrid-native-runtime-contract-invalid');
   const runtime = value.runtimeInfo;
-  if (!record(runtime) || Object.keys(runtime).length !== 4 || runtime.kind !== value.mode
-    || runtime.startup !== 'native-session-resume' || runtime.profileNamespace !== (value.mode === 'hybrid-native' ? 'zabor-desktop-hybrid' : 'zabor-desktop-hybrid-private')
-    || runtime.credentialStorage !== 'native-only') throw new Error('private-native-runtime-contract-invalid');
+  if (!record(runtime) || Object.keys(runtime).length !== 4 || runtime.kind !== 'hybrid-native'
+    || runtime.startup !== 'native-session-resume' || runtime.profileNamespace !== 'zabor-desktop-hybrid'
+    || runtime.credentialStorage !== 'native-only') throw new Error('hybrid-native-runtime-contract-invalid');
   if (value.desktop !== undefined && (!record(value.desktop) || Object.keys(value.desktop).length !== 2
     || value.desktop.protocol !== 1 || value.desktop.generation !== null && (!Number.isInteger(value.desktop.generation)
-    || (value.desktop.generation as number) < 1 || (value.desktop.generation as number) > 0xffffffff))) throw new Error('private-native-desktop-contract-invalid');
-  return value as unknown as PrivateRuntimeInfo;
+    || (value.desktop.generation as number) < 1 || (value.desktop.generation as number) > 0xffffffff))) throw new Error('hybrid-native-desktop-contract-invalid');
+  return value as unknown as HybridRuntimeInfo;
 }
 
-let privateNative = false;
+let hybridNative = false;
 
-export function setPrivateNativePresentation(enabled: boolean): void { privateNative = enabled; }
+export function setHybridNativePresentation(enabled: boolean): void { hybridNative = enabled; }
 
-export function isPrivateNativePresentation(): boolean { return privateNative; }
+export function isHybridNativePresentation(): boolean { return hybridNative; }
 
 export class NativeOperationError extends PrototypeOperationError {
   constructor(public readonly operation: string) {
     super();
-    this.message = 'private-native-operation-unavailable';
+    this.message = 'hybrid-native-operation-unavailable';
     this.name = 'NativeOperationError';
   }
 }
 
 export function denied(): never {
-  throw privateNative ? new NativeOperationError('unavailable') : new PrototypeOperationError();
+  throw hybridNative ? new NativeOperationError('unavailable') : new PrototypeOperationError();
 }
 
 export async function deniedAsync(): Promise<never> {
@@ -107,7 +107,7 @@ export function prototypeFacade<T extends object>(presentation: Partial<T>): T {
     get(target, property) {
       if (Object.prototype.hasOwnProperty.call(target, property)) return Reflect.get(target, property);
       if (property === 'then' || typeof property === 'symbol') return undefined;
-      return privateNative ? async () => { throw new NativeOperationError(String(property)); } : deniedAsync;
+      return hybridNative ? async () => { throw new NativeOperationError(String(property)); } : deniedAsync;
     }
   }) as T;
 }

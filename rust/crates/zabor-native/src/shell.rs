@@ -2932,9 +2932,7 @@ async fn worker(
     let chat_io = session_io.chat_io.clone();
     let file_io = session_io.file_io.clone();
     let audio_controls = audio_preferences.controls.clone();
-    let signing = match if !cfg!(debug_assertions) && crate::private_update::private_version(&admission_version).is_some() {
-        Attestation::from_private_local(&admission_version).map(Some)
-    } else { Attestation::from_environment(&admission_version) } {
+    let signing = match Attestation::from_environment(&admission_version) {
         Ok(signing) => signing,
         Err(_) => {
             update(UiEvent::Error(AuthError::ClientRejected));
@@ -2956,6 +2954,7 @@ async fn worker(
     ping_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending_ping: Option<std::pin::Pin<Box<dyn std::future::Future<Output = (IntentTicket, Option<u32>)> + Send>>> = None;
     let mut voice: Option<VoiceSession> = None;
+    let mut udp_identity: Option<Arc<zabor_native::media::direct_udp::DirectUdpIdentity>> = None;
     let mut media_events: Option<mpsc::Receiver<MediaEvent>> = None;
     let mut voice_ticket: Option<IntentTicket> = None;
     let mut ended_voice_ticket: Option<IntentTicket> = None;
@@ -3446,6 +3445,26 @@ async fn worker(
             _ = stop.cancelled() => break,
             action = intents.next() => { command_ticket = intents.ticket(); match action { CriticalAction::Leave => Command::Leave, CriticalAction::Logout => Command::Logout } },
             _ = chat_io.controls.notified() => continue,
+            result = async { match pending_ping.as_mut() { Some(ping) => ping.await, None => std::future::pending().await } } => {
+                pending_ping = None;
+                let (ticket, result) = result;
+                if session_ready && hub.as_ref().is_some_and(HubConnection::is_connected) {
+                    ping_probe.record_control(result);
+                    let bucket = match result {
+                        Some(ms) if ms < 50 => "ok_lt50",
+                        Some(ms) if ms < 150 => "ok_lt150",
+                        Some(_) => "ok_ge150",
+                        None => "timeout",
+                    };
+                    zabor_native::flight_recorder::global().record(
+                        zabor_native::flight_recorder::DiagnosticEventKind::PingBucket,
+                        bucket,
+                        "control",
+                    );
+                    SessionWork::new(&intents, ticket, &stop, update.as_ref()).publish(UiEvent::Ping(result));
+                }
+                continue;
+            },
             event = async { match events.as_mut() { Some(events) => events.recv().await, None => std::future::pending().await } } => {
                 match event {
                     Some(event) => {
@@ -3876,6 +3895,47 @@ async fn worker(
                                 }
                             }
                             }).is_none() { continue; }
+                        let peer_to_pin = voice.as_ref().and_then(|active_voice| {
+                            if event.target == "UserJoinedChannel"
+                                && active_voice.channel.is_some()
+                                && event.arguments.get(1).and_then(Value::as_str)
+                                    == active_voice.channel.as_deref()
+                            {
+                                event
+                                    .arguments
+                                    .first()
+                                    .and_then(|v| v["id"].as_str())
+                                    .filter(|id| !id.is_empty())
+                                    .map(str::to_owned)
+                            } else if event.target == "ReceiveWebRTCOffer" {
+                                event
+                                    .arguments
+                                    .first()
+                                    .and_then(Value::as_str)
+                                    .filter(|id| !id.is_empty() && active_voice.has_peer(id))
+                                    .map(str::to_owned)
+                            } else {
+                                None
+                            }
+                        });
+                        if let (Some(hub_conn), Some(engine), Some(peer)) =
+                            (hub.as_ref(), chat.as_mut(), peer_to_pin)
+                        {
+                            let local_id = current_user.as_ref().map(|u| u.id.as_str()).unwrap_or("");
+                            let already_pinned =
+                                udp_identity.as_ref().is_some_and(|id| id.has_peer(&peer));
+                            if peer != local_id && !already_pinned {
+                                prefetch_peer_key(
+                                    hub_conn,
+                                    engine,
+                                    &peer,
+                                    Duration::from_millis(1500),
+                                    &stop,
+                                )
+                                .await;
+                                sync_udp_identity(Some(engine), &mut udp_identity, voice.as_mut());
+                            }
+                        }
                         if let (Some(voice), Some(hub), Some(ticket)) = (voice.as_mut(), hub.as_ref(), voice_ticket) {
                             let result = tokio::select! { _ = stop.cancelled() => break, result = intents.run(ticket, IntentScope::Voice, voice.handle(hub, &event.target, &event.arguments)) => result };
                             if result.is_none() { continue; }
@@ -4114,26 +4174,6 @@ async fn worker(
                 continue;
             },
             command = commands.recv(), if hub.as_ref().is_none_or(HubConnection::is_connected) => { let Some(queued) = command else { break; }; if !intents.is_current(queued.ticket, queued.command.scope()) { continue; } command_ticket = queued.ticket; queued.command },
-            result = async { match pending_ping.as_mut() { Some(ping) => ping.await, None => std::future::pending().await } } => {
-                pending_ping = None;
-                let (ticket, result) = result;
-                if session_ready && hub.as_ref().is_some_and(HubConnection::is_connected) {
-                    ping_probe.record_control(result);
-                    let bucket = match result {
-                        Some(ms) if ms < 50 => "ok_lt50",
-                        Some(ms) if ms < 150 => "ok_lt150",
-                        Some(_) => "ok_ge150",
-                        None => "timeout",
-                    };
-                    zabor_native::flight_recorder::global().record(
-                        zabor_native::flight_recorder::DiagnosticEventKind::PingBucket,
-                        bucket,
-                        "control",
-                    );
-                    SessionWork::new(&intents, ticket, &stop, update.as_ref()).publish(UiEvent::Ping(result));
-                }
-                continue;
-            },
             completion = async { match file_jobs.as_mut().filter(|jobs| jobs.has_jobs()) { Some(jobs) => jobs.next_completion().await, None => std::future::pending().await } } => {
                 let Some(mut completion) = completion else { continue; };
                 if let Some(peer) = completion.incoming_peer().map(str::to_owned) {
@@ -4928,6 +4968,7 @@ async fn worker(
                                             Err(error) => offline_error = Some(error),
                                         }
                                     }
+                                    sync_udp_identity(Some(engine), &mut udp_identity, voice.as_mut());
                                     if offline_error.is_none() && (opening_peer.is_some() || repinning_peer.is_some()) {
                                         if let Some(profile) = profile.as_ref() {
                                             match sync_offline_inbox(
@@ -6664,6 +6705,28 @@ async fn worker(
             &stop,
             update.as_ref(),
         );
+        let active_udp_identity = match &command {
+            Command::Join(_) | Command::Call(_) | Command::AnswerCall(_, true) => {
+                if let (Some(connection), Some(engine), Command::Call(peer) | Command::AnswerCall(peer, true)) =
+                    (hub.as_ref(), chat.as_mut(), &command)
+                {
+                    let already_pinned = udp_identity.as_ref().is_some_and(|id| id.has_peer(peer));
+                    if !already_pinned {
+                        prefetch_peer_key(
+                            connection,
+                            engine,
+                            peer,
+                            Duration::from_millis(1500),
+                            &stop,
+                        )
+                        .await;
+                    }
+                }
+                sync_udp_identity(chat.as_ref(), &mut udp_identity, None);
+                udp_identity.clone()
+            }
+            _ => None,
+        };
         let operation = async {
             match command {
                 Command::Account(_)
@@ -6753,7 +6816,7 @@ async fn worker(
                         return Err(AuthError::Network);
                     };
                     if voice.is_none() {
-                        let (session, receiver) = VoiceSession::new(
+                        let (mut session, receiver) = VoiceSession::new(
                             &connection,
                             user,
                             audio_preferences.relay_only(),
@@ -6762,6 +6825,7 @@ async fn worker(
                         )
                         .await
                         .map_err(|_| AuthError::Network)?;
+                        session.set_udp_identity(active_udp_identity.clone());
                         let Some(replaced) = voice_work.install_voice(
                             &mut voice,
                             &mut media_events,
@@ -6900,6 +6964,7 @@ async fn worker(
                     )
                     .await
                     .map_err(|_| AuthError::Network)?;
+                    session.set_udp_identity(active_udp_identity.clone());
                     session
                         .prepare_call(&peer)
                         .await
@@ -7223,6 +7288,7 @@ async fn worker(
                     )
                     .await
                     .map_err(|_| AuthError::Network)?;
+                    session.set_udp_identity(active_udp_identity.clone());
                     session
                         .prepare_call(&peer)
                         .await
@@ -7264,6 +7330,31 @@ async fn worker(
             abandoned_call |= starting_call;
             continue;
         };
+        if let Ok(UiEvent::Voice(_, users)) = &result {
+            if let (Some(connection), Some(engine)) = (hub.as_ref(), chat.as_mut()) {
+                let local_id = current_user.as_ref().map(|u| u.id.as_str()).unwrap_or("");
+                let deadline = std::time::Instant::now() + Duration::from_millis(2000);
+                let mut updated = false;
+                for member in users {
+                    if member.id == local_id {
+                        continue;
+                    }
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let already_pinned =
+                        udp_identity.as_ref().is_some_and(|id| id.has_peer(&member.id));
+                    if !already_pinned {
+                        prefetch_peer_key(connection, engine, &member.id, rem, &stop).await;
+                        updated = true;
+                    }
+                }
+                if updated {
+                    sync_udp_identity(Some(engine), &mut udp_identity, voice.as_mut());
+                }
+            }
+        }
         if result.is_err() || matches!(&result, Ok(UiEvent::VoiceEnded)) {
             if let Some((owner, peer)) = call_failure {
                 update(
@@ -9140,6 +9231,74 @@ async fn maintain_chat_prekeys(
         .save_owner_prekeys(engine.owner(), exported.as_bytes())
         .map_err(|_| ChatError::Storage)?;
     Ok(())
+}
+
+fn sync_udp_identity(
+    chat: Option<&ChatEngine>,
+    cache: &mut Option<Arc<zabor_native::media::direct_udp::DirectUdpIdentity>>,
+    voice: Option<&mut VoiceSession>,
+) {
+    let Some(engine) = chat else {
+        *cache = None;
+        if let Some(session) = voice {
+            session.set_udp_identity(None);
+        }
+        return;
+    };
+    let need_rebuild = cache
+        .as_ref()
+        .is_none_or(|existing| existing.local_id() != engine.owner());
+    if need_rebuild {
+        *cache = zabor_native::media::direct_udp::DirectUdpIdentity::from_chat_identity(
+            engine.owner().to_owned(),
+            engine.identity(),
+        )
+        .map(Arc::new);
+    }
+    if let Some(id) = cache.as_ref() {
+        if let Ok(entries) = engine.store().all_trusted_public_keys(engine.owner()) {
+            for (peer, jwk) in entries {
+                let _ = id.set_peer_jwk(&peer, &jwk);
+            }
+        }
+        if let Some(session) = voice {
+            session.set_udp_identity(Some(id.clone()));
+        }
+    }
+}
+
+async fn prefetch_peer_key(
+    hub: &HubConnection,
+    engine: &mut ChatEngine,
+    peer: &str,
+    timeout: Duration,
+    stop: &CancellationToken,
+) {
+    let fetched = tokio::select! {
+        _ = stop.cancelled() => return,
+        res = tokio::time::timeout(
+            timeout,
+            hub.invoke("GetChatPublicKey", vec![json!(peer)], timeout),
+        ) => res,
+    };
+    let Ok(Ok(value)) = fetched else {
+        return;
+    };
+    if value.is_null() {
+        return;
+    }
+    let Ok(bundle) = serde_json::from_value::<zabor_native::chat_offline::RecipientBundle>(value) else {
+        return;
+    };
+    let Ok((fingerprint, canonical)) =
+        zabor_native::chat_crypto::fingerprint_hex(&bundle.public_key_jwk)
+    else {
+        return;
+    };
+    if let Ok(false) = engine.accept_peer_bundle(peer, &fingerprint, &canonical) {
+        let previous = engine.key_fingerprint(peer).ok().flatten().unwrap_or_default();
+        engine.mark_key_changed(peer, previous, fingerprint, canonical.to_string());
+    }
 }
 
 async fn ensure_peer_key(

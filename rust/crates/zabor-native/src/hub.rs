@@ -361,7 +361,7 @@ impl HubConnection {
             .max_message_size(Some(MAX_RECORD_BYTES + 1))
             .max_frame_size(Some(MAX_RECORD_BYTES + 1));
         let (mut socket, _) =
-            tokio_tungstenite::connect_async_with_config(request, Some(config), false)
+            tokio_tungstenite::connect_async_with_config(request, Some(config), true)
                 .await
                 .map_err(|_| {
                     crate::flight_recorder::global().record(

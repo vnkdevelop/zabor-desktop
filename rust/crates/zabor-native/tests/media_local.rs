@@ -191,3 +191,290 @@ async fn video_subscription_restarts_on_the_existing_rtp_receiver_and_invalidate
         bob.close();
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn mid_session_screen_share_renegotiation_delivers_video_both_ways_and_across_restarts() {
+    use libwebrtc::audio_source::{native::NativeAudioSource, AudioSourceOptions};
+    use libwebrtc::peer_connection::PeerConnectionState;
+    use libwebrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
+    use libwebrtc::video_source::{native::NativeVideoSource, VideoResolution};
+    use zabor_native::video::{VideoDelivery, VideoReceiver};
+
+    timeout(Duration::from_secs(30), async {
+        let (mut alice, mut alice_events) = MediaEngine::new("alice".into());
+        let (mut bob, mut bob_events) = MediaEngine::new("bob".into());
+        alice.authorize_peers(["bob".into()]);
+        bob.authorize_peers(["alice".into()]);
+        alice.attach_audio_source(NativeAudioSource::new(AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false }, 48000, 1, 20)).unwrap();
+        bob.attach_audio_source(NativeAudioSource::new(AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false }, 48000, 1, 20)).unwrap();
+
+        let offer = alice.offer("bob", false).await.unwrap();
+        let answer = bob.receive_offer("alice", &offer).await.unwrap().unwrap();
+        alice.receive_answer("bob", &answer).await.unwrap();
+
+        let mut alice_connected = false;
+        let mut bob_connected = false;
+        while !alice_connected || !bob_connected {
+            tokio::select! {
+                event = alice_events.recv() => match event {
+                    Some(MediaEvent::Ice { payload, .. }) => bob.receive_ice("alice", &payload).await.unwrap(),
+                    Some(MediaEvent::Connection { state: PeerConnectionState::Connected, .. }) => alice_connected = true,
+                    Some(MediaEvent::Track { track: MediaStreamTrack::Video(_), .. }) => panic!("unexpected video track on alice during voice-only connect"),
+                    _ => {},
+                },
+                event = bob_events.recv() => match event {
+                    Some(MediaEvent::Ice { payload, .. }) => alice.receive_ice("bob", &payload).await.unwrap(),
+                    Some(MediaEvent::Connection { state: PeerConnectionState::Connected, .. }) => bob_connected = true,
+                    Some(MediaEvent::Track { track: MediaStreamTrack::Video(_), .. }) => panic!("unexpected video track on bob during voice-only connect"),
+                    _ => {},
+                },
+            }
+        }
+
+        let source_a1 = NativeVideoSource::new(VideoResolution { width: 160, height: 96 }, true);
+        alice.set_video_with_quality(source_a1.clone(), "medium").unwrap();
+        let offer = alice.offer_when_stable("bob").await.unwrap().unwrap();
+        let answer = bob.receive_offer("alice", &offer).await.unwrap().unwrap();
+        alice.receive_answer("bob", &answer).await.unwrap();
+
+        let (tx_b1, mut frames_b1) = tokio::sync::mpsc::channel::<VideoDelivery>(8);
+        let sink_b1 = Arc::new(move |frame| { let _ = tx_b1.try_send(frame); });
+        let mut recv_b1 = timeout(Duration::from_secs(5), async {
+            let mut ticker = tokio::time::interval(Duration::from_millis(33));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => { source_a1.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, I420Buffer::new_black(160, 96))); },
+                    event = alice_events.recv() => { if let Some(MediaEvent::Ice { payload, .. }) = event { bob.receive_ice("alice", &payload).await.unwrap(); } },
+                    event = bob_events.recv() => match event {
+                        Some(MediaEvent::Ice { payload, .. }) => alice.receive_ice("bob", &payload).await.unwrap(),
+                        Some(MediaEvent::Track { track: MediaStreamTrack::Video(track), lifetime, .. }) => break VideoReceiver::new(track, lifetime, sink_b1),
+                        _ => {},
+                    },
+                }
+            }
+        }).await.expect("bob must receive video track when alice starts sharing after voice connect");
+        recv_b1.start();
+        let frame = timeout(Duration::from_secs(5), async {
+            let mut ticker = tokio::time::interval(Duration::from_millis(33));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => { source_a1.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, I420Buffer::new_black(160, 96))); },
+                    frame = frames_b1.recv() => { let frame = frame.unwrap(); if frame.lease.is_alive() { break frame; } },
+                    event = alice_events.recv() => { if let Some(MediaEvent::Ice { payload, .. }) = event { bob.receive_ice("alice", &payload).await.unwrap(); } },
+                    event = bob_events.recv() => { if let Some(MediaEvent::Ice { payload, .. }) = event { alice.receive_ice("bob", &payload).await.unwrap(); } },
+                }
+            }
+        }).await.expect("bob must decode video frame from alice");
+        assert_eq!((frame.frame.width, frame.frame.height), (160, 96));
+
+        let source_b = NativeVideoSource::new(VideoResolution { width: 160, height: 96 }, true);
+        bob.set_video_with_quality(source_b.clone(), "low").unwrap();
+        let offer = bob.offer_when_stable("alice").await.unwrap().unwrap();
+        let answer = alice.receive_offer("bob", &offer).await.unwrap().unwrap();
+        bob.receive_answer("alice", &answer).await.unwrap();
+
+        let (tx_a, mut frames_a) = tokio::sync::mpsc::channel::<VideoDelivery>(8);
+        let sink_a = Arc::new(move |frame| { let _ = tx_a.try_send(frame); });
+        let mut recv_a = timeout(Duration::from_secs(5), async {
+            let mut ticker = tokio::time::interval(Duration::from_millis(33));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => { source_b.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, I420Buffer::new_black(160, 96))); },
+                    event = bob_events.recv() => { if let Some(MediaEvent::Ice { payload, .. }) = event { alice.receive_ice("bob", &payload).await.unwrap(); } },
+                    event = alice_events.recv() => match event {
+                        Some(MediaEvent::Ice { payload, .. }) => bob.receive_ice("alice", &payload).await.unwrap(),
+                        Some(MediaEvent::Track { track: MediaStreamTrack::Video(track), lifetime, .. }) => break VideoReceiver::new(track, lifetime, sink_a),
+                        _ => {},
+                    },
+                }
+            }
+        }).await.expect("alice must receive video track when bob starts sharing simultaneously");
+        recv_a.start();
+        let frame = timeout(Duration::from_secs(5), async {
+            let mut ticker = tokio::time::interval(Duration::from_millis(33));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => { source_b.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, I420Buffer::new_black(160, 96))); },
+                    frame = frames_a.recv() => { let frame = frame.unwrap(); if frame.lease.is_alive() { break frame; } },
+                    event = bob_events.recv() => { if let Some(MediaEvent::Ice { payload, .. }) = event { alice.receive_ice("bob", &payload).await.unwrap(); } },
+                    event = alice_events.recv() => { if let Some(MediaEvent::Ice { payload, .. }) = event { bob.receive_ice("alice", &payload).await.unwrap(); } },
+                }
+            }
+        }).await.expect("alice must decode video frame from bob");
+        assert_eq!((frame.frame.width, frame.frame.height), (160, 96));
+
+        recv_b1.stop();
+        alice.set_video(None).unwrap();
+        let offer = alice.offer_when_stable("bob").await.unwrap().unwrap();
+        let answer = bob.receive_offer("alice", &offer).await.unwrap().unwrap();
+        alice.receive_answer("bob", &answer).await.unwrap();
+
+        let source_a2 = NativeVideoSource::new(VideoResolution { width: 160, height: 96 }, true);
+        alice.set_video_with_quality(source_a2.clone(), "high").unwrap();
+        let offer = alice.offer_when_stable("bob").await.unwrap().unwrap();
+        let answer = bob.receive_offer("alice", &offer).await.unwrap().unwrap();
+        alice.receive_answer("bob", &answer).await.unwrap();
+
+        let (tx_b2, mut frames_b2) = tokio::sync::mpsc::channel::<VideoDelivery>(8);
+        let sink_b2 = Arc::new(move |frame| { let _ = tx_b2.try_send(frame); });
+        let mut recv_b2 = timeout(Duration::from_secs(5), async {
+            let mut ticker = tokio::time::interval(Duration::from_millis(33));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => { source_a2.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, I420Buffer::new_black(160, 96))); },
+                    event = alice_events.recv() => { if let Some(MediaEvent::Ice { payload, .. }) = event { bob.receive_ice("alice", &payload).await.unwrap(); } },
+                    event = bob_events.recv() => match event {
+                        Some(MediaEvent::Ice { payload, .. }) => alice.receive_ice("bob", &payload).await.unwrap(),
+                        Some(MediaEvent::Track { track: MediaStreamTrack::Video(track), lifetime, .. }) => break VideoReceiver::new(track, lifetime, sink_b2),
+                        _ => {},
+                    },
+                }
+            }
+        }).await.expect("bob must receive video track after alice stops and restarts stream");
+        recv_b2.start();
+        let frame = timeout(Duration::from_secs(5), async {
+            let mut ticker = tokio::time::interval(Duration::from_millis(33));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => { source_a2.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, I420Buffer::new_black(160, 96))); },
+                    frame = frames_b2.recv() => { let frame = frame.unwrap(); if frame.lease.is_alive() { break frame; } },
+                    event = alice_events.recv() => { if let Some(MediaEvent::Ice { payload, .. }) = event { bob.receive_ice("alice", &payload).await.unwrap(); } },
+                    event = bob_events.recv() => { if let Some(MediaEvent::Ice { payload, .. }) = event { alice.receive_ice("bob", &payload).await.unwrap(); } },
+                }
+            }
+        }).await.expect("bob must decode restarted video frame from alice");
+        assert_eq!((frame.frame.width, frame.frame.height), (160, 96));
+
+        recv_a.stop();
+        recv_b2.stop();
+        alice.close();
+        bob.close();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn answerer_shares_first_and_late_joiner_offers_first_deliver_video_frames() {
+    use libwebrtc::audio_source::{native::NativeAudioSource, AudioSourceOptions};
+    use libwebrtc::peer_connection::PeerConnectionState;
+    use libwebrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
+    use libwebrtc::video_source::{native::NativeVideoSource, VideoResolution};
+    use zabor_native::video::{VideoDelivery, VideoReceiver};
+
+    timeout(Duration::from_secs(30), async {
+        let (mut alice, mut alice_events) = MediaEngine::new("alice".into());
+        let (mut bob, mut bob_events) = MediaEngine::new("bob".into());
+        alice.authorize_peers(["bob".into()]);
+        bob.authorize_peers(["alice".into()]);
+        alice.attach_audio_source(NativeAudioSource::new(AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false }, 48000, 1, 20)).unwrap();
+        bob.attach_audio_source(NativeAudioSource::new(AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false }, 48000, 1, 20)).unwrap();
+
+        let offer = alice.offer("bob", false).await.unwrap();
+        let answer = bob.receive_offer("alice", &offer).await.unwrap().unwrap();
+        alice.receive_answer("bob", &answer).await.unwrap();
+
+        let mut alice_connected = false;
+        let mut bob_connected = false;
+        while !alice_connected || !bob_connected {
+            tokio::select! {
+                event = alice_events.recv() => match event {
+                    Some(MediaEvent::Ice { payload, .. }) => bob.receive_ice("alice", &payload).await.unwrap(),
+                    Some(MediaEvent::Connection { state: PeerConnectionState::Connected, .. }) => alice_connected = true,
+                    Some(MediaEvent::Track { track: MediaStreamTrack::Video(_), .. }) => panic!("unexpected video track on alice"),
+                    _ => {},
+                },
+                event = bob_events.recv() => match event {
+                    Some(MediaEvent::Ice { payload, .. }) => alice.receive_ice("bob", &payload).await.unwrap(),
+                    Some(MediaEvent::Connection { state: PeerConnectionState::Connected, .. }) => bob_connected = true,
+                    Some(MediaEvent::Track { track: MediaStreamTrack::Video(_), .. }) => panic!("unexpected video track on bob"),
+                    _ => {},
+                },
+            }
+        }
+
+        let source_bob = NativeVideoSource::new(VideoResolution { width: 160, height: 96 }, true);
+        bob.set_video_with_quality(source_bob.clone(), "medium").unwrap();
+        let offer = bob.offer_when_stable("alice").await.unwrap().unwrap();
+        let answer = alice.receive_offer("bob", &offer).await.unwrap().unwrap();
+        bob.receive_answer("alice", &answer).await.unwrap();
+
+        let (tx, mut frames) = tokio::sync::mpsc::channel::<VideoDelivery>(8);
+        let sink = Arc::new(move |frame| { let _ = tx.try_send(frame); });
+        let mut recv = timeout(Duration::from_secs(5), async {
+            let mut ticker = tokio::time::interval(Duration::from_millis(33));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => { source_bob.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, I420Buffer::new_black(160, 96))); },
+                    event = bob_events.recv() => { if let Some(MediaEvent::Ice { payload, .. }) = event { alice.receive_ice("bob", &payload).await.unwrap(); } },
+                    event = alice_events.recv() => match event {
+                        Some(MediaEvent::Ice { payload, .. }) => bob.receive_ice("alice", &payload).await.unwrap(),
+                        Some(MediaEvent::Track { track: MediaStreamTrack::Video(track), lifetime, .. }) => break VideoReceiver::new(track, lifetime, sink),
+                        _ => {},
+                    },
+                }
+            }
+        }).await.expect("alice must receive video track when answerer bob shares first");
+        recv.start();
+        let frame = timeout(Duration::from_secs(5), async {
+            let mut ticker = tokio::time::interval(Duration::from_millis(33));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => { source_bob.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, I420Buffer::new_black(160, 96))); },
+                    frame = frames.recv() => { let frame = frame.unwrap(); if frame.lease.is_alive() { break frame; } },
+                    event = bob_events.recv() => { if let Some(MediaEvent::Ice { payload, .. }) = event { alice.receive_ice("bob", &payload).await.unwrap(); } },
+                    event = alice_events.recv() => { if let Some(MediaEvent::Ice { payload, .. }) = event { bob.receive_ice("alice", &payload).await.unwrap(); } },
+                }
+            }
+        }).await.expect("alice must decode video frame from answerer bob");
+        assert_eq!((frame.frame.width, frame.frame.height), (160, 96));
+        recv.stop();
+        alice.close();
+        bob.close();
+
+        let (mut streamer, mut streamer_events) = MediaEngine::new("streamer".into());
+        let (mut joiner, mut joiner_events) = MediaEngine::new("joiner".into());
+        streamer.authorize_peers(["joiner".into()]);
+        joiner.authorize_peers(["streamer".into()]);
+        streamer.attach_audio_source(NativeAudioSource::new(AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false }, 48000, 1, 20)).unwrap();
+        joiner.attach_audio_source(NativeAudioSource::new(AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false }, 48000, 1, 20)).unwrap();
+
+        let source_late = NativeVideoSource::new(VideoResolution { width: 160, height: 96 }, true);
+        streamer.set_video_with_quality(source_late.clone(), "medium").unwrap();
+
+        let offer = joiner.offer("streamer", false).await.unwrap();
+        let answer = streamer.receive_offer("joiner", &offer).await.unwrap().unwrap();
+        joiner.receive_answer("streamer", &answer).await.unwrap();
+
+        let (tx_late, mut frames_late) = tokio::sync::mpsc::channel::<VideoDelivery>(8);
+        let sink_late = Arc::new(move |frame| { let _ = tx_late.try_send(frame); });
+        let mut recv_late = timeout(Duration::from_secs(5), async {
+            let mut ticker = tokio::time::interval(Duration::from_millis(33));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => { source_late.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, I420Buffer::new_black(160, 96))); },
+                    event = streamer_events.recv() => { if let Some(MediaEvent::Ice { payload, .. }) = event { joiner.receive_ice("streamer", &payload).await.unwrap(); } },
+                    event = joiner_events.recv() => match event {
+                        Some(MediaEvent::Ice { payload, .. }) => streamer.receive_ice("joiner", &payload).await.unwrap(),
+                        Some(MediaEvent::Track { track: MediaStreamTrack::Video(track), lifetime, .. }) => break VideoReceiver::new(track, lifetime, sink_late),
+                        _ => {},
+                    },
+                }
+            }
+        }).await.expect("late joiner offering first must receive video track from existing streamer");
+        recv_late.start();
+        let frame = timeout(Duration::from_secs(5), async {
+            let mut ticker = tokio::time::interval(Duration::from_millis(33));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => { source_late.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, I420Buffer::new_black(160, 96))); },
+                    frame = frames_late.recv() => { let frame = frame.unwrap(); if frame.lease.is_alive() { break frame; } },
+                    event = streamer_events.recv() => { if let Some(MediaEvent::Ice { payload, .. }) = event { joiner.receive_ice("streamer", &payload).await.unwrap(); } },
+                    event = joiner_events.recv() => { if let Some(MediaEvent::Ice { payload, .. }) = event { streamer.receive_ice("joiner", &payload).await.unwrap(); } },
+                }
+            }
+        }).await.expect("late joiner offering first must decode video frame from existing streamer");
+        assert_eq!((frame.frame.width, frame.frame.height), (160, 96));
+        recv_late.stop();
+        streamer.close();
+        joiner.close();
+    }).await.unwrap();
+}

@@ -1,9 +1,11 @@
+pub mod adpcm;
 pub mod denoiser;
 #[cfg(feature = "neural")]
 pub mod df_ort;
 pub mod expander;
 pub mod filters;
 pub mod jitter;
+pub mod lpc;
 #[cfg(feature = "neural")]
 pub mod silero_ort;
 
@@ -172,9 +174,12 @@ pub fn measure_voicing_ring(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adpcm::{decode_adpcm_block, AdpcmEncoder};
     use crate::expander::{db_to_lin, SoftExpander};
     use crate::filters::{AdaptiveNotchBank, UllConditioner, FRAME_LEN};
-    use crate::jitter::{FrameCadence, JitterRing, PopAction, UltraVoiceHeader, ULTRA_VOICE_VERSION};
+    use crate::jitter::{
+        FrameCadence, JitterRing, PopAction, UllCodec, UltraVoiceHeader, ULTRA_VOICE_VERSION,
+    };
     use core::f64::consts::PI;
 
     fn block_rms(samples: &[f32]) -> f64 {
@@ -236,6 +241,46 @@ mod tests {
         let loud_peak = loud_1k[2400..].iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
         assert!(loud_peak <= 0.995, "loud voice must not clip, got {loud_peak}");
         assert!(loud_out / loud_in < 1.15, "loud mic must not be over-boosted, got {:.2}x", loud_out / loud_in);
+        cond.reset();
+        let mut first_click = vec![0.6_f32; 96];
+        cond.process_slice(&mut first_click);
+        assert!(first_click[0].abs() < 1e-4, "startup ramp must begin smoothly at 0");
+        cond.reset();
+        let noise_amp = db_to_lin(-55.0) as f32;
+        let mut rng = 0x9E37_79B9_u32;
+        let mut quiet_tail = Vec::new();
+        for b in 0..80 {
+            let mut blk = [0.0_f32; 96];
+            for s in &mut blk {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let w = ((rng >> 16) as f32 / 32768.0 - 1.0) * noise_amp * 1.732;
+                *s = w;
+            }
+            cond.process_slice(&mut blk);
+            if b >= 60 {
+                quiet_tail.extend_from_slice(&blk);
+            }
+        }
+        let quiet_out_db = 20.0 * block_rms(&quiet_tail).max(1e-6).log10();
+        assert!(quiet_out_db < -54.0, "ULL steady noise floor should be suppressed below -54 dBFS, got {quiet_out_db:.2} dBFS");
+        cond.reset();
+        let mut silence_head = [0.0_f32; 96];
+        cond.process_slice(&mut silence_head);
+        let mut room_tail = Vec::new();
+        for b in 0..120 {
+            let mut blk = [0.0_f32; 96];
+            for s in &mut blk {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let w = ((rng >> 16) as f32 / 32768.0 - 1.0) * noise_amp * 1.732;
+                *s = w;
+            }
+            cond.process_slice(&mut blk);
+            if b >= 100 {
+                room_tail.extend_from_slice(&blk);
+            }
+        }
+        let room_out_db = 20.0 * block_rms(&room_tail).max(1e-6).log10();
+        assert!(room_out_db < -54.0, "ULL noise floor must recover after initial silence, got {room_out_db:.2} dBFS");
     }
 
     #[test]
@@ -313,6 +358,9 @@ mod tests {
             version: ULTRA_VOICE_VERSION,
             cadence: FrameCadence::Ms2_5,
             dtx_silence: false,
+            codec: UllCodec::Opus,
+            has_redundant_prev: false,
+            cap_adpcm: true,
             seq: 42,
             capture_epoch: 7,
             timestamp_samples: 123_456,
@@ -341,6 +389,9 @@ mod tests {
                 version: ULTRA_VOICE_VERSION,
                 cadence,
                 dtx_silence: false,
+                codec: UllCodec::Opus,
+                has_redundant_prev: false,
+                cap_adpcm: false,
                 seq,
                 capture_epoch: 1,
                 timestamp_samples: ts,
@@ -357,6 +408,9 @@ mod tests {
             version: ULTRA_VOICE_VERSION,
             cadence: FrameCadence::Ms2_5,
             dtx_silence: false,
+            codec: UllCodec::Opus,
+            has_redundant_prev: false,
+            cap_adpcm: false,
             seq: 0,
             capture_epoch: 2,
             timestamp_samples: 0,
@@ -375,6 +429,9 @@ mod tests {
                     version: ULTRA_VOICE_VERSION,
                     cadence: FrameCadence::Ms2_5,
                     dtx_silence: false,
+                    codec: UllCodec::Opus,
+                    has_redundant_prev: false,
+                    cap_adpcm: false,
                     seq: b_seq,
                     capture_epoch: 3,
                     timestamp_samples: b_ts,
@@ -398,6 +455,57 @@ mod tests {
             "steady burst buffered samples too high: {}",
             burst_ring.buffered_samples()
         );
+    }
+
+    #[test]
+    fn adpcm_ull_codec_is_zero_delay_high_snr_and_recovers_lost_packets() {
+        let mut enc = AdpcmEncoder::new();
+        let total = 96 * 20;
+        let input: Vec<f32> = (0..total)
+            .map(|i| 0.35 * (2.0 * PI * 440.0 * i as f64 / 48_000.0).sin() as f32)
+            .collect();
+        let mut decoded = Vec::with_capacity(total);
+        let mut buf = [0u8; 64];
+        for chunk in input.chunks_exact(96) {
+            let n = enc.encode_block(chunk, &mut buf).unwrap();
+            assert_eq!(n, 51);
+            let mut out = [0.0_f32; 96];
+            assert_eq!(decode_adpcm_block(&buf[..n], 96, &mut out), Some(96));
+            decoded.extend_from_slice(&out);
+        }
+        let sig_energy: f64 = input[96..].iter().map(|s| f64::from(*s).powi(2)).sum();
+        let err_energy: f64 = input[96..]
+            .iter()
+            .zip(decoded[96..].iter())
+            .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
+            .sum();
+        let snr_db = 10.0 * (sig_energy / err_energy.max(1e-12)).log10();
+        assert!(snr_db > 30.0, "expected ADPCM SNR > 30 dB, got {snr_db:.2} dB");
+
+        let mut ring = JitterRing::new();
+        let h0 = UltraVoiceHeader {
+            version: ULTRA_VOICE_VERSION,
+            cadence: FrameCadence::Ms2,
+            dtx_silence: false,
+            codec: UllCodec::Adpcm,
+            has_redundant_prev: false,
+            cap_adpcm: true,
+            seq: 10,
+            capture_epoch: 1,
+            timestamp_samples: 0,
+            rx_loss_pct: 0,
+        };
+        ring.push_packet(&h0, &[0.2_f32; 96], 0);
+        let h2 = UltraVoiceHeader {
+            seq: 12,
+            timestamp_samples: 192,
+            has_redundant_prev: true,
+            ..h0
+        };
+        assert!(ring.needs_previous_seq(&h2));
+        assert!(ring.push_recovered_previous(11, &[0.3_f32; 96]));
+        ring.push_packet(&h2, &[0.4_f32; 96], 4000);
+        assert_eq!(ring.buffered_samples(), 288);
     }
 
     #[cfg(feature = "resampler")]
@@ -491,12 +599,133 @@ mod tests {
         let noise_in = block_rms(&frames[5]);
         let noise_out = block_rms(&run1[5]);
         assert!(noise_out < noise_in, "expected noise attenuation: {noise_out} < {noise_in}");
+        let mut s_rng = 0x51A7_2026_u32;
+        let noise_frames: Vec<[f32; FRAME_LEN]> = (0..60)
+            .map(|_| {
+                std::array::from_fn(|_| {
+                    s_rng = s_rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((s_rng >> 16) as f32 / 32768.0 - 1.0) * 0.03
+                })
+            })
+            .collect();
+        let mut noise_in_sq = 0.0_f64;
+        let mut noise_in_n = 0usize;
+        for f in &noise_frames[30..] {
+            for &s in f {
+                noise_in_sq += f64::from(s) * f64::from(s);
+                noise_in_n += 1;
+            }
+        }
+        let noise_in_db = 20.0 * (noise_in_sq / noise_in_n as f64).sqrt().max(1e-6).log10();
+        let mut tail_db = [0.0_f64; 4];
+        for (idx, strength) in [5.0_f32, 15.0, 25.0, 30.0].into_iter().enumerate() {
+            let mut d = DeepFilterOrtDenoiser::from_bytes(&bytes, strength, 0.0, "ort").unwrap();
+            let mut out = [0.0_f32; FRAME_LEN];
+            let mut sum_sq = 0.0_f64;
+            let mut count = 0usize;
+            for (fi, f) in noise_frames.iter().enumerate() {
+                d.process_frame(f, &mut out).unwrap();
+                if fi >= 30 {
+                    for &s in &out {
+                        sum_sq += f64::from(s) * f64::from(s);
+                        count += 1;
+                    }
+                }
+            }
+            tail_db[idx] = 20.0 * (sum_sq / count as f64).sqrt().max(1e-6).log10();
+        }
+        let atten: Vec<f64> = tail_db.iter().map(|t| noise_in_db - t).collect();
+        eprintln!(
+            "[DF3_SLIDER] in={noise_in_db:.1}dB | s5={:.1}dB(-{:.1}) s15={:.1}dB(-{:.1}) s25={:.1}dB(-{:.1}) s30={:.1}dB(-{:.1})",
+            tail_db[0], atten[0], tail_db[1], atten[1], tail_db[2], atten[2], tail_db[3], atten[3]
+        );
+        assert!(atten[0] >= 4.0 && atten[0] <= 7.0, "s5 expected ~5 dB atten, got {:.1} dB", atten[0]);
+        assert!(atten[1] >= 13.5 && atten[1] <= 17.0, "s15 expected ~15 dB atten, got {:.1} dB", atten[1]);
+        assert!(atten[2] >= 23.0 && atten[2] <= 27.5, "s25 expected ~25 dB atten, got {:.1} dB", atten[2]);
+        assert!(atten[3] >= 30.0, "s30 expected >= 30 dB atten, got {:.1} dB", atten[3]);
         ort.reset().unwrap();
         for (f, expected) in frames.iter().zip(run1.iter()) {
             let mut out = [0.0_f32; FRAME_LEN];
             ort.process_frame(f, &mut out).unwrap();
             for (&a, &b) in out.iter().zip(expected.iter()) {
                 assert!((a - b).abs() < 1e-6, "post-reset determinism diff {}", (a - b).abs());
+            }
+        }
+        if let Ok(wav_path) = std::env::var("ZABOR_BENCH_WAV") {
+            let raw = std::fs::read(&wav_path).unwrap();
+            let mut pos = 12usize;
+            let mut pcm = Vec::new();
+            while pos + 8 <= raw.len() {
+                let id = &raw[pos..pos + 4];
+                let sz = u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]) as usize;
+                pos += 8;
+                if pos + sz > raw.len() {
+                    break;
+                }
+                if id == b"data" {
+                    for ch in raw[pos..pos + sz].chunks_exact(4) {
+                        pcm.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                    }
+                    break;
+                }
+                pos += sz + (sz & 1);
+            }
+            let measure = |name: &str, d: &mut dyn VoiceDenoiser| {
+                let mut times = Vec::new();
+                let mut sp_sq = 0.0_f64;
+                let mut sp_n = 0usize;
+                let mut q_sq = 0.0_f64;
+                let mut q_n = 0usize;
+                let mut over_10ms = 0usize;
+                let mut prev = 0.0_f32;
+                let mut max_jump = 0.0_f32;
+                let mut out_f = [0.0_f32; FRAME_LEN];
+                let mut in_f = [0.0_f32; FRAME_LEN];
+                for chunk in pcm.chunks_exact(FRAME_LEN) {
+                    in_f.copy_from_slice(chunk);
+                    let in_r = block_rms(&in_f);
+                    let t0 = std::time::Instant::now();
+                    d.process_frame(&in_f, &mut out_f).unwrap();
+                    let us = t0.elapsed().as_micros() as u64;
+                    times.push(us);
+                    if us > 10_000 {
+                        over_10ms += 1;
+                    }
+                    for &s in &out_f {
+                        let j = (s - prev).abs();
+                        if j > max_jump {
+                            max_jump = j;
+                        }
+                        prev = s;
+                    }
+                    if in_r > 0.015 {
+                        for &s in &out_f {
+                            sp_sq += f64::from(s) * f64::from(s);
+                            sp_n += 1;
+                        }
+                    } else if in_r < 0.002 {
+                        for &s in &out_f {
+                            q_sq += f64::from(s) * f64::from(s);
+                            q_n += 1;
+                        }
+                    }
+                }
+                times.sort_unstable();
+                let p = |q: f64| times[((times.len().saturating_sub(1)) as f64 * q) as usize];
+                let sp_db = 20.0 * (sp_sq / sp_n.max(1) as f64).sqrt().max(1e-6).log10();
+                let q_db = 20.0 * (q_sq / q_n.max(1) as f64).sqrt().max(1e-6).log10();
+                eprintln!(
+                    "[BENCH] {name}: p50={}us p95={}us p99={}us max={}us over10ms={over_10ms}/{} speech={sp_db:.1}dB quiet={q_db:.1}dB max_jump={max_jump:.3}",
+                    p(0.50), p(0.95), p(0.99), *times.last().unwrap_or(&0), times.len()
+                );
+            };
+            for s in [5.0_f32, 10.0, 15.0, 20.0, 25.0, 30.0] {
+                let mut d = DeepFilterOrtDenoiser::from_bytes(&bytes, s, 0.0, "df3-ll").unwrap();
+                measure(&format!("df3_ll_s{s}"), &mut d);
+            }
+            for s in [15.0_f32, 19.0, 30.0] {
+                let mut d = crate::denoiser::RnnoiseV02::new(s).unwrap();
+                measure(&format!("rnnoise_s{s}"), &mut d);
             }
         }
     }
@@ -529,5 +758,269 @@ mod tests {
         assert!(!gate.is_speech_active(), "isolated click must not open speech gate");
         gate.reset();
         assert!(!gate.is_speech_active());
+
+        if let Ok(wav_path) = std::env::var("ZABOR_TEST_WAV") {
+            let raw = std::fs::read(&wav_path).expect("read ZABOR_TEST_WAV");
+            let mut pos = 12usize;
+            let mut pcm = Vec::new();
+            while pos + 8 <= raw.len() {
+                let id = &raw[pos..pos + 4];
+                let sz = u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]) as usize;
+                pos += 8;
+                if pos + sz > raw.len() {
+                    break;
+                }
+                if id == b"data" {
+                    for ch in raw[pos..pos + sz].chunks_exact(4) {
+                        pcm.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                    }
+                    break;
+                }
+                pos += sz + (sz & 1);
+            }
+            assert!(pcm.len() > 48_000 * 5);
+            let mut stress = Vec::with_capacity(pcm.len() + 48_000 * 2);
+            for i in 0..24_000 {
+                let t = i as f64 / 48_000.0;
+                stress.push((0.92 * (2.0 * PI * 48.0 * t).sin()) as f32);
+            }
+            stress.extend(std::iter::repeat_n(0.0_f32, 9_600));
+            stress.push(0.95);
+            stress.push(-0.90);
+            stress.push(0.70);
+            stress.extend(std::iter::repeat_n(0.0_f32, 9_597));
+            stress.extend_from_slice(&pcm);
+
+            let df_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../zabor-native/assets/models/DeepFilterNet3_ll_onnx.tar.gz");
+            let df_bytes = std::fs::read(&df_path).unwrap();
+
+            for (label, scale, use_df, _use_rnn) in [
+                ("df3_ll_normal", 1.0_f32, true, false),
+                ("df3_ll_whisper_m18db", 0.125_f32, true, false),
+                ("rnnoise_normal", 1.0_f32, false, true),
+                ("rnnoise_whisper_m18db", 0.125_f32, false, true),
+            ] {
+                let mut denoiser: Box<dyn crate::denoiser::VoiceDenoiser> = if use_df {
+                    Box::new(
+                        crate::denoiser::DeepFilterOrtDenoiser::from_bytes(
+                            &df_bytes,
+                            15.0,
+                            0.025,
+                            "df3-ll",
+                        )
+                        .unwrap(),
+                    )
+                } else {
+                    Box::new(crate::denoiser::RnnoiseV02::new(19.0).unwrap())
+                };
+                let mut dc = crate::filters::DcBlocker::new(48_000.0, 20.0);
+                let mut hpf = crate::filters::Biquad::high_pass(
+                    48_000.0,
+                    75.0,
+                    core::f64::consts::FRAC_1_SQRT_2,
+                );
+                let mut notch = crate::filters::AdaptiveNotchBank::new(48_000.0);
+                let mut sg_raw = SileroSpeechGate::from_bytes(&bytes).unwrap();
+                let mut sg_post = SileroSpeechGate::from_bytes(&bytes).unwrap();
+                let mut delay_buf = [[0.0_f32; FRAME_LEN]; 4];
+                let mut idx = 0usize;
+                let delay_frames = (denoiser.algorithmic_delay_samples() / FRAME_LEN).min(3);
+                let blow_end_frame = (24_000 + 9_600 + 9_600) / FRAME_LEN;
+                let mut raw_states = Vec::new();
+                let mut post_states = Vec::new();
+                let mut raw_blow = 0usize;
+                let mut post_blow = 0usize;
+                let mut raw_only = 0usize;
+                let mut post_only = 0usize;
+                let mut raw_quiet_open = 0usize;
+                let mut post_quiet_open = 0usize;
+                let mut quiet_frames = 0usize;
+                for (fi, chunk) in stress.chunks_exact(FRAME_LEN).enumerate() {
+                    let mut inp = [0.0_f32; FRAME_LEN];
+                    for (d, &s) in inp.iter_mut().zip(chunk.iter()) {
+                        *d = if fi >= blow_end_frame { s * scale } else { s };
+                    }
+                    let in_r = block_rms(&inp);
+                    let mut clean = inp;
+                    dc.process_slice(&mut clean);
+                    hpf.process_slice(&mut clean);
+                    notch.process_block(&mut clean);
+                    delay_buf[idx].copy_from_slice(&clean);
+                    let read_idx = (idx + 4 - delay_frames) % 4;
+                    idx = (idx + 1) % 4;
+                    let mut den_out = [0.0_f32; FRAME_LEN];
+                    denoiser.process_frame(&clean, &mut den_out).unwrap();
+                    let mut g_raw_out = den_out;
+                    let mut g_post_out = den_out;
+                    sg_raw.process_frame(&delay_buf[read_idx], &mut g_raw_out).unwrap();
+                    let post_analysis = den_out;
+                    sg_post.process_frame(&post_analysis, &mut g_post_out).unwrap();
+                    let ro = sg_raw.is_speech_active();
+                    let po = sg_post.is_speech_active();
+                    if fi < blow_end_frame {
+                        if ro {
+                            raw_blow += 1;
+                        }
+                        if po {
+                            post_blow += 1;
+                        }
+                    } else {
+                        raw_states.push(ro);
+                        post_states.push(po);
+                        if ro && !po {
+                            raw_only += 1;
+                        } else if po && !ro {
+                            post_only += 1;
+                        }
+                        if in_r < 0.002 * f64::from(scale) {
+                            quiet_frames += 1;
+                            if ro {
+                                raw_quiet_open += 1;
+                            }
+                            if po {
+                                post_quiet_open += 1;
+                            }
+                        }
+                    }
+                }
+                let count_gaps = |st: &[bool]| -> usize {
+                    let mut gaps = 0usize;
+                    let mut seen_open = false;
+                    let mut closed_run = 0usize;
+                    for &v in st {
+                        if v {
+                            if seen_open && (1..=15).contains(&closed_run) {
+                                gaps += 1;
+                            }
+                            seen_open = true;
+                            closed_run = 0;
+                        } else if seen_open {
+                            closed_run += 1;
+                        }
+                    }
+                    gaps
+                };
+                let n = raw_states.len().max(1) as f64;
+                let r_pct = 100.0 * raw_states.iter().filter(|&&x| x).count() as f64 / n;
+                let p_pct = 100.0 * post_states.iter().filter(|&&x| x).count() as f64 / n;
+                let rq_pct = 100.0 * raw_quiet_open as f64 / quiet_frames.max(1) as f64;
+                let pq_pct = 100.0 * post_quiet_open as f64 / quiet_frames.max(1) as f64;
+                eprintln!(
+                    "[COMPARE] {label}: RAW(open={r_pct:.1}%, blow={raw_blow}, gaps={}, quiet_open={rq_pct:.1}%) vs POST(open={p_pct:.1}%, blow={post_blow}, gaps={}, quiet_open={pq_pct:.1}%) | raw_only={raw_only} post_only={post_only}",
+                    count_gaps(&raw_states),
+                    count_gaps(&post_states),
+                );
+                assert!(raw_blow == 0, "{label}: blow/knock must not open raw-aligned Silero ({raw_blow})");
+                assert!(r_pct > 25.0, "{label}: raw-aligned Silero missed speech ({r_pct:.1}%)");
+            }
+            for (label, scale, use_df, use_rnn) in [
+                ("silero_normal_after_blow", 1.0_f32, false, false),
+                ("silero_whisper_minus18db_after_blow", 0.125_f32, false, false),
+                ("df3_ll_plus_silero", 1.0_f32, true, false),
+                ("rnnoise_plus_silero", 1.0_f32, false, true),
+            ] {
+                let denoiser: Box<dyn crate::denoiser::VoiceDenoiser> = if use_df {
+                    Box::new(
+                        crate::denoiser::DeepFilterOrtDenoiser::from_bytes(
+                            &df_bytes,
+                            15.0,
+                            0.025,
+                            "df3-ll",
+                        )
+                        .unwrap(),
+                    )
+                } else if use_rnn {
+                    Box::new(crate::denoiser::RnnoiseV02::new(19.0).unwrap())
+                } else {
+                    Box::new(crate::denoiser::NullDenoiser)
+                };
+                let sg = SileroSpeechGate::from_bytes(&bytes).unwrap();
+                let mut pipe = crate::denoiser::CausalHqPipeline::new(
+                    denoiser,
+                    use_df || use_rnn,
+                    use_df || use_rnn,
+                    15.0,
+                    None,
+                )
+                .with_speech_gate(Some(sg));
+                let mut blow_opened = 0usize;
+                let mut voice_open = 0usize;
+                let mut voice_frames = 0usize;
+                let mut voice_sq = 0.0_f64;
+                let mut voice_n = 0usize;
+                let mut quiet_sq = 0.0_f64;
+                let mut quiet_n = 0usize;
+                let blow_end_frame = (24_000 + 9_600 + 9_600) / FRAME_LEN;
+                for (fi, chunk) in stress.chunks_exact(FRAME_LEN).enumerate() {
+                    let mut inp = [0.0_f32; FRAME_LEN];
+                    for (d, &s) in inp.iter_mut().zip(chunk.iter()) {
+                        *d = if fi >= blow_end_frame { s * scale } else { s };
+                    }
+                    let mut out = [0.0_f32; FRAME_LEN];
+                    let _ = pipe.process_frame(&inp, &mut out).unwrap();
+                    if fi < blow_end_frame {
+                        if pipe.is_speech_active() {
+                            blow_opened += 1;
+                        }
+                    } else {
+                        voice_frames += 1;
+                        let in_r = block_rms(&inp);
+                        if pipe.is_speech_active() {
+                            voice_open += 1;
+                        }
+                        if in_r > 0.008 * f64::from(scale) {
+                            for &s in &out {
+                                voice_sq += f64::from(s) * f64::from(s);
+                                voice_n += 1;
+                            }
+                        } else if in_r < 0.002 * f64::from(scale) {
+                            for &s in &out {
+                                quiet_sq += f64::from(s) * f64::from(s);
+                                quiet_n += 1;
+                            }
+                        }
+                    }
+                }
+                let open_pct = 100.0 * voice_open as f64 / voice_frames.max(1) as f64;
+                let v_db = 20.0 * (voice_sq / voice_n.max(1) as f64).sqrt().max(1e-6).log10();
+                let q_db = 20.0 * (quiet_sq / quiet_n.max(1) as f64).sqrt().max(1e-6).log10();
+                eprintln!(
+                    "[REAL_VOICE] {label}: blow_open_frames={blow_opened} voice_open={open_pct:.1}% speech_rms={v_db:.1}dB quiet_rms={q_db:.1}dB"
+                );
+                assert!(blow_opened == 0, "{label}: blow/knock must not open Silero (opened {blow_opened})");
+                assert!(open_pct > 25.0, "{label}: Silero failed to recognize real speech ({open_pct:.1}%)");
+            }
+            let mut ull = UllConditioner::new(48_000.0);
+            let mut enc = AdpcmEncoder::new();
+            let mut buf = [0u8; 64];
+            let mut sp_sq = 0.0_f64;
+            let mut sp_n = 0usize;
+            let mut q_sq = 0.0_f64;
+            let mut q_n = 0usize;
+            for chunk in pcm.chunks_exact(96) {
+                let in_r = block_rms(chunk);
+                let mut work = [0.0_f32; 96];
+                work.copy_from_slice(chunk);
+                ull.process_slice(&mut work);
+                let n = enc.encode_block(&work, &mut buf).unwrap();
+                let mut dec = [0.0_f32; 96];
+                let _ = decode_adpcm_block(&buf[..n], 96, &mut dec).unwrap();
+                if in_r > 0.015 {
+                    for &s in &dec {
+                        sp_sq += f64::from(s) * f64::from(s);
+                        sp_n += 1;
+                    }
+                } else if in_r < 0.002 {
+                    for &s in &dec {
+                        q_sq += f64::from(s) * f64::from(s);
+                        q_n += 1;
+                    }
+                }
+            }
+            let sp_db = 20.0 * (sp_sq / sp_n.max(1) as f64).sqrt().max(1e-6).log10();
+            let q_db = 20.0 * (q_sq / q_n.max(1) as f64).sqrt().max(1e-6).log10();
+            eprintln!("[REAL_VOICE] ull_plus_adpcm: speech_rms={sp_db:.1}dB quiet_rms={q_db:.1}dB");
+        }
     }
 }

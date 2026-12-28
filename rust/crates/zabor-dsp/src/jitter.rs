@@ -2,12 +2,44 @@ use std::collections::BTreeMap;
 
 pub const ULTRA_VOICE_HEADER_LEN: usize = 12;
 pub const ULTRA_VOICE_VERSION: u8 = 0x02;
-pub const MIN_JITTER_SAMPLES: usize = 168;
+pub const ULTRA_VOICE_CTRL_VERSION: u8 = 0x03;
+pub const ULTRA_CTRL_PING: u8 = 1;
+pub const ULTRA_CTRL_PONG: u8 = 2;
+pub const ULTRA_CTRL_UDP_SETUP: u8 = 3;
+pub const ULTRA_CTRL_UDP_SETUP_SIGNED: u8 = 4;
+pub const MIN_JITTER_SAMPLES: usize = 96;
 pub const MAX_JITTER_SAMPLES: usize = 5760;
 pub const MAX_PLC_SAMPLES: usize = 1920;
 pub const PLC_FADE_SAMPLES: usize = 960;
+const MAX_PLC_RECOVERY_SAMPLES: usize = 480;
+const MAX_LATE_PAD_SAMPLES: f64 = 576.0;
 const RING_CAPACITY: usize = 16_384;
 const LOSS_WINDOW_PACKETS: usize = 200;
+const EXCESS_WINDOW_PACKETS: usize = 64;
+
+pub fn encode_ping_pong(kind: u8, ping_id: u32, tx_us: u64) -> [u8; 14] {
+    let mut out = [0u8; 14];
+    out[0] = ULTRA_VOICE_CTRL_VERSION;
+    out[1] = kind;
+    out[2..6].copy_from_slice(&ping_id.to_le_bytes());
+    out[6..14].copy_from_slice(&tx_us.to_le_bytes());
+    out
+}
+
+pub fn decode_ping_pong(bytes: &[u8]) -> Option<(u8, u32, u64)> {
+    if bytes.len() < 14 || bytes[0] != ULTRA_VOICE_CTRL_VERSION {
+        return None;
+    }
+    let kind = bytes[1];
+    if kind != ULTRA_CTRL_PING && kind != ULTRA_CTRL_PONG {
+        return None;
+    }
+    let ping_id = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
+    let tx_us = u64::from_le_bytes([
+        bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13],
+    ]);
+    Some((kind, ping_id, tx_us))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -15,6 +47,7 @@ pub enum FrameCadence {
     Ms2_5 = 0,
     Ms5 = 1,
     Ms10 = 2,
+    Ms2 = 3,
 }
 
 impl FrameCadence {
@@ -23,12 +56,14 @@ impl FrameCadence {
             0 => Some(Self::Ms2_5),
             1 => Some(Self::Ms5),
             2 => Some(Self::Ms10),
+            3 => Some(Self::Ms2),
             _ => None,
         }
     }
 
     pub fn samples_48k(self) -> usize {
         match self {
+            Self::Ms2 => 96,
             Self::Ms2_5 => 120,
             Self::Ms5 => 240,
             Self::Ms10 => 480,
@@ -37,6 +72,7 @@ impl FrameCadence {
 
     pub fn duration_ms_f32(self) -> f32 {
         match self {
+            Self::Ms2 => 2.0,
             Self::Ms2_5 => 2.5,
             Self::Ms5 => 5.0,
             Self::Ms10 => 10.0,
@@ -44,11 +80,22 @@ impl FrameCadence {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UllCodec {
+    #[default]
+    Opus = 0,
+    Adpcm = 1,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UltraVoiceHeader {
     pub version: u8,
     pub cadence: FrameCadence,
     pub dtx_silence: bool,
+    pub codec: UllCodec,
+    pub has_redundant_prev: bool,
+    pub cap_adpcm: bool,
     pub seq: u16,
     pub capture_epoch: u16,
     pub timestamp_samples: u32,
@@ -58,7 +105,20 @@ pub struct UltraVoiceHeader {
 impl UltraVoiceHeader {
     pub fn encode(&self, out: &mut [u8; ULTRA_VOICE_HEADER_LEN]) {
         out[0] = self.version;
-        out[1] = (self.cadence as u8) | if self.dtx_silence { 0b100 } else { 0 };
+        let mut flags = self.cadence as u8;
+        if self.dtx_silence {
+            flags |= 0b0000_0100;
+        }
+        if self.codec == UllCodec::Adpcm {
+            flags |= 0b0000_1000;
+        }
+        if self.has_redundant_prev {
+            flags |= 0b0001_0000;
+        }
+        if self.cap_adpcm {
+            flags |= 0b0010_0000;
+        }
+        out[1] = flags;
         out[2..4].copy_from_slice(&self.seq.to_le_bytes());
         out[4..6].copy_from_slice(&self.capture_epoch.to_le_bytes());
         out[6..10].copy_from_slice(&self.timestamp_samples.to_le_bytes());
@@ -71,7 +131,14 @@ impl UltraVoiceHeader {
             return None;
         }
         let cadence = FrameCadence::from_code(bytes[1])?;
-        let dtx_silence = (bytes[1] & 0b100) != 0;
+        let dtx_silence = (bytes[1] & 0b0000_0100) != 0;
+        let codec = if (bytes[1] & 0b0000_1000) != 0 {
+            UllCodec::Adpcm
+        } else {
+            UllCodec::Opus
+        };
+        let has_redundant_prev = (bytes[1] & 0b0001_0000) != 0;
+        let cap_adpcm = (bytes[1] & 0b0010_0000) != 0;
         let seq = u16::from_le_bytes([bytes[2], bytes[3]]);
         let capture_epoch = u16::from_le_bytes([bytes[4], bytes[5]]);
         let timestamp_samples = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
@@ -80,6 +147,9 @@ impl UltraVoiceHeader {
             version: bytes[0],
             cadence,
             dtx_silence,
+            codec,
+            has_redundant_prev,
+            cap_adpcm,
             seq,
             capture_epoch,
             timestamp_samples,
@@ -103,10 +173,12 @@ pub struct JitterRing {
     frac_pos: f64,
     target_samples: f64,
     jitter_samples: f64,
-    rel_arrival_samples: f64,
-    rel_media_samples: f64,
-    min_transit: f64,
-    transit_initialized: bool,
+    excess_ring: [f32; EXCESS_WINDOW_PACKETS],
+    excess_idx: usize,
+    excess_count: usize,
+    pkt_since_percentile: u8,
+    p90_samples: f64,
+    late_pad_samples: f64,
     last_arrival_us: Option<u64>,
     last_timestamp: Option<u32>,
     capture_epoch: Option<u16>,
@@ -137,10 +209,12 @@ impl JitterRing {
             frac_pos: 0.0,
             target_samples: MIN_JITTER_SAMPLES as f64,
             jitter_samples: 0.0,
-            rel_arrival_samples: 0.0,
-            rel_media_samples: 0.0,
-            min_transit: 0.0,
-            transit_initialized: false,
+            excess_ring: [0.0; EXCESS_WINDOW_PACKETS],
+            excess_idx: 0,
+            excess_count: 0,
+            pkt_since_percentile: 0,
+            p90_samples: 0.0,
+            late_pad_samples: 0.0,
             last_arrival_us: None,
             last_timestamp: None,
             capture_epoch: None,
@@ -163,10 +237,12 @@ impl JitterRing {
         self.frac_pos = 0.0;
         self.target_samples = MIN_JITTER_SAMPLES as f64;
         self.jitter_samples = 0.0;
-        self.rel_arrival_samples = 0.0;
-        self.rel_media_samples = 0.0;
-        self.min_transit = 0.0;
-        self.transit_initialized = false;
+        self.excess_ring.fill(0.0);
+        self.excess_idx = 0;
+        self.excess_count = 0;
+        self.pkt_since_percentile = 0;
+        self.p90_samples = 0.0;
+        self.late_pad_samples = 0.0;
         self.last_arrival_us = None;
         self.last_timestamp = None;
         self.next_seq = None;
@@ -216,6 +292,31 @@ impl JitterRing {
         self.loss_idx = (self.loss_idx + 1) % LOSS_WINDOW_PACKETS;
     }
 
+    pub fn needs_previous_seq(&self, header: &UltraVoiceHeader) -> bool {
+        if !header.has_redundant_prev {
+            return false;
+        }
+        let Some(expected) = self.next_seq else {
+            return false;
+        };
+        let delta = header.seq.wrapping_sub(expected) as i16;
+        delta == 1
+    }
+
+    pub fn push_recovered_previous(&mut self, prev_seq: u16, prev_samples: &[f32]) -> bool {
+        let Some(expected) = self.next_seq else {
+            return false;
+        };
+        if prev_seq != expected {
+            return false;
+        }
+        self.record_outcome(false);
+        self.push_pcm(prev_samples);
+        self.next_seq = Some(prev_seq.wrapping_add(1));
+        let _ = self.drain_reorder();
+        true
+    }
+
     pub fn push_packet(
         &mut self,
         header: &UltraVoiceHeader,
@@ -230,24 +331,34 @@ impl JitterRing {
             if arrival_delta <= MAX_JITTER_SAMPLES as f64 * 4.0
                 && media_delta <= MAX_JITTER_SAMPLES as f64 * 4.0
             {
-                self.rel_arrival_samples += arrival_delta;
-                self.rel_media_samples += media_delta;
-                let transit = self.rel_arrival_samples - self.rel_media_samples;
-                if !self.transit_initialized || transit < self.min_transit {
-                    self.min_transit = transit;
-                    self.transit_initialized = true;
-                } else {
-                    self.min_transit += (transit - self.min_transit) * 0.002;
-                }
-                let excess = (transit - self.min_transit).clamp(0.0, MAX_JITTER_SAMPLES as f64);
+                let excess = (arrival_delta - media_delta)
+                    .abs()
+                    .clamp(0.0, MAX_JITTER_SAMPLES as f64);
                 self.jitter_samples += (excess - self.jitter_samples) / 16.0;
-                let loss_pad = f64::from(self.reported_loss_pct()) * 20.0;
-                let desired = (MIN_JITTER_SAMPLES as f64 + 1.35 * self.jitter_samples + loss_pad)
+                self.excess_ring[self.excess_idx] = excess as f32;
+                self.excess_idx = (self.excess_idx + 1) % EXCESS_WINDOW_PACKETS;
+                self.excess_count = (self.excess_count + 1).min(EXCESS_WINDOW_PACKETS);
+                self.pkt_since_percentile = self.pkt_since_percentile.saturating_add(1);
+                if self.excess_count < 8 || self.pkt_since_percentile >= 2 {
+                    self.pkt_since_percentile = 0;
+                    let mut scratch = [0.0_f32; EXCESS_WINDOW_PACKETS];
+                    scratch[..self.excess_count]
+                        .copy_from_slice(&self.excess_ring[..self.excess_count]);
+                    scratch[..self.excess_count].sort_unstable_by(f32::total_cmp);
+                    let idx = (self.excess_count.saturating_sub(1) * 90) / 100;
+                    self.p90_samples = f64::from(scratch[idx]);
+                }
+                self.late_pad_samples = (self.late_pad_samples - 0.20).max(0.0);
+                let loss_pad = f64::from(self.reported_loss_pct()) * 24.0;
+                let desired = (MIN_JITTER_SAMPLES as f64
+                    + 1.05 * self.p90_samples
+                    + self.late_pad_samples
+                    + loss_pad)
                     .clamp(MIN_JITTER_SAMPLES as f64, MAX_JITTER_SAMPLES as f64);
                 let alpha = if desired > self.target_samples {
-                    0.20
+                    0.25
                 } else {
-                    0.04
+                    0.08
                 };
                 self.target_samples += alpha * (desired - self.target_samples);
             }
@@ -271,7 +382,6 @@ impl JitterRing {
             self.record_outcome(false);
             self.push_pcm(samples);
             self.next_seq = Some(header.seq.wrapping_add(1));
-            self.plc_elapsed = 0;
             return self.drain_reorder();
         }
         if (delta as usize) <= 8 {
@@ -288,7 +398,6 @@ impl JitterRing {
         self.next_seq = Some(header.seq.wrapping_add(1));
         self.record_outcome(false);
         self.push_pcm(samples);
-        self.plc_elapsed = 0;
         missing
     }
 
@@ -356,7 +465,7 @@ impl JitterRing {
     fn push_pcm(&mut self, samples: &[f32]) {
         let target = self.target_samples.round() as usize;
         let max_keep = if !self.primed {
-            (target.saturating_add(240)).max(480).min(RING_CAPACITY - 1)
+            (target.saturating_add(480)).max(960).min(RING_CAPACITY - 1)
         } else {
             MAX_JITTER_SAMPLES.saturating_mul(2).min(RING_CAPACITY - 1)
         };
@@ -368,11 +477,7 @@ impl JitterRing {
             let v = if s.is_finite() { s } else { 0.0 };
             self.push_one(v);
         }
-        if !self.primed {
-            if self.filled as f64 >= self.target_samples {
-                self.primed = true;
-            }
-        } else {
+        if self.primed {
             let hard_cap = (target.saturating_add(1440)).max(2400).min(RING_CAPACITY - 1);
             let trim_to = (target.saturating_add(480)).max(720);
             if self.filled > hard_cap && self.filled > trim_to {
@@ -420,16 +525,24 @@ impl JitterRing {
     }
 
     pub fn drift_ratio(&self) -> f64 {
-        let err = self.filled as f64 - self.target_samples;
-        if err.abs() <= 48.0 {
+        self.drift_ratio_for(0)
+    }
+
+    pub fn drift_ratio_for(&self, pop_samples: usize) -> f64 {
+        let post_fill = self.filled.saturating_sub(pop_samples) as f64;
+        let err = post_fill - self.target_samples;
+        if err.abs() <= 24.0 {
             return 1.0;
         }
-        if err > 240.0 {
-            let excess = ((err - 240.0) / 960.0).clamp(0.0, 1.0);
-            return (1.005 + excess * 0.030).clamp(1.005, 1.035);
+        if err > 24.0 {
+            if err <= 192.0 {
+                return (1.002 + ((err - 24.0) / 168.0) * 0.016).clamp(1.002, 1.018);
+            }
+            let excess = ((err - 192.0) / 768.0).clamp(0.0, 1.0);
+            return (1.018 + excess * 0.014).clamp(1.018, 1.032);
         }
-        let norm = (err / self.target_samples.max(120.0)).clamp(-1.0, 1.0);
-        (1.0 + norm * 0.005).clamp(0.995, 1.005)
+        let deficit = ((-err - 24.0) / 168.0).clamp(0.0, 1.0);
+        (1.0 - deficit * 0.015).clamp(0.985, 0.998)
     }
 
     pub fn pop_into(&mut self, out: &mut [f32]) -> PopAction {
@@ -437,7 +550,12 @@ impl JitterRing {
             return PopAction::Samples(0);
         }
         if !self.primed {
-            if self.filled as f64 >= self.target_samples {
+            let prime_goal = self
+                .target_samples
+                .round()
+                .min(480.0)
+                .max((out.len().min(480)) as f64);
+            if self.filled as f64 >= prime_goal {
                 self.primed = true;
             } else {
                 out.fill(0.0);
@@ -447,8 +565,16 @@ impl JitterRing {
         if self.filled < out.len() + 4 {
             let _ = self.flush_missing_for_plc();
         }
-        if self.filled < 4 {
+        let recovery_cushion = (self.target_samples * 0.5).clamp(MIN_JITTER_SAMPLES as f64, 384.0) as usize;
+        let recovery_exit = out.len().saturating_add(recovery_cushion).min(MAX_JITTER_SAMPLES);
+        let hold_for_recovery = self.plc_elapsed > 0
+            && self.plc_elapsed < MAX_PLC_RECOVERY_SAMPLES
+            && self.filled < recovery_exit;
+        if self.filled < 4 || hold_for_recovery {
             let n = out.len();
+            if self.plc_elapsed == 0 {
+                self.late_pad_samples = (self.late_pad_samples + 48.0).min(MAX_LATE_PAD_SAMPLES);
+            }
             if self.plc_elapsed < MAX_PLC_SAMPLES {
                 self.plc_elapsed = self.plc_elapsed.saturating_add(n);
                 return PopAction::Plc {
@@ -467,7 +593,7 @@ impl JitterRing {
             return PopAction::Silence(n);
         }
         self.plc_elapsed = 0;
-        let ratio = self.drift_ratio();
+        let ratio = self.drift_ratio_for(out.len());
         let mut produced = 0usize;
         for sample in out.iter_mut() {
             if self.filled < 4 {
@@ -632,5 +758,112 @@ impl Resampler48 {
             }
         }
         written
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_header(seq: u16, ts: u32) -> UltraVoiceHeader {
+        UltraVoiceHeader {
+            version: ULTRA_VOICE_VERSION,
+            cadence: FrameCadence::Ms2,
+            dtx_silence: false,
+            codec: UllCodec::Adpcm,
+            has_redundant_prev: false,
+            cap_adpcm: true,
+            seq,
+            capture_epoch: 1,
+            timestamp_samples: ts,
+            rx_loss_pct: 0,
+        }
+    }
+
+    #[test]
+    fn percentile_target_rejects_single_spike_and_widens_on_plc() {
+        let mut ring = JitterRing::new();
+        let frame = [0.1_f32; 96];
+        let mut arrival = 0u64;
+        for i in 0..80u32 {
+            if i == 30 {
+                arrival += 22_000;
+            } else if i == 31 {
+                arrival += 100;
+            } else if i > 0 {
+                arrival += 2_000;
+            }
+            ring.push_packet(&mk_header(i as u16, i * 96), &frame, arrival);
+        }
+        let target = ring.target_delay_ms();
+        assert!(
+            target <= 4.0,
+            "single 20ms outlier must not inflate target_delay_ms: {target}"
+        );
+
+        while ring.buffered_samples() >= 4 {
+            let mut tmp = [0.0_f32; 96];
+            if !matches!(ring.pop_into(&mut tmp), PopAction::Samples(_)) {
+                break;
+            }
+        }
+        let mut plc_out = [0.0_f32; 96];
+        let action = ring.pop_into(&mut plc_out);
+        assert!(matches!(action, PopAction::Plc { .. }));
+        ring.push_packet(&mk_header(80, 80 * 96), &frame, arrival + 2_000);
+        assert!(ring.target_delay_ms() > target);
+    }
+
+    #[test]
+    fn drift_ratio_bounds_and_ping_pong_codec() {
+        let mut ring = JitterRing::new();
+        let frame = [0.0_f32; 96];
+        assert!((0.985..=1.0).contains(&ring.drift_ratio_for(0)));
+        ring.push_packet(&mk_header(0, 0), &frame, 0);
+        assert_eq!(ring.drift_ratio_for(0), 1.0);
+        assert!((0.985..=1.0).contains(&ring.drift_ratio_for(96)));
+        for i in 1..20u16 {
+            ring.push_packet(&mk_header(i, u32::from(i) * 96), &frame, u64::from(i) * 2_000);
+        }
+        let r = ring.drift_ratio_for(0);
+        assert!((1.002..=1.032).contains(&r), "unexpected drift ratio: {r}");
+
+        let pkt = encode_ping_pong(ULTRA_CTRL_PING, 42, 123_456_789);
+        assert_eq!(
+            decode_ping_pong(&pkt),
+            Some((ULTRA_CTRL_PING, 42, 123_456_789))
+        );
+        assert_eq!(decode_ping_pong(&pkt[..10]), None);
+    }
+
+    #[test]
+    fn ren_10ms_plc_recovery_restores_cushion_without_swallowing_tail() {
+        let mut ring = JitterRing::new();
+        let frame = [0.2_f32; 96];
+        let mut out = [0.0_f32; 480];
+        ring.push_packet(&mk_header(0, 0), &frame, 0);
+        assert_eq!(ring.pop_into(&mut out), PopAction::Silence(480));
+        for i in 1..5u16 {
+            ring.push_packet(&mk_header(i, u32::from(i) * 96), &frame, u64::from(i) * 2_000);
+        }
+        assert!(matches!(ring.pop_into(&mut out), PopAction::Samples(_)));
+        while ring.buffered_samples() >= 4 {
+            let mut drain = [0.0_f32; 16];
+            if !matches!(ring.pop_into(&mut drain), PopAction::Samples(_)) {
+                break;
+            }
+        }
+        let mut tail = [0.0_f32; 4];
+        assert!(matches!(ring.pop_into(&mut tail), PopAction::Plc { .. }));
+        ring.push_packet(&mk_header(5, 5 * 96), &frame, 10_000);
+        assert!(matches!(ring.pop_into(&mut out), PopAction::Plc { .. }));
+        let mut played = false;
+        for _ in 0..3 {
+            if matches!(ring.pop_into(&mut out), PopAction::Samples(_)) {
+                played = true;
+                break;
+            }
+        }
+        assert!(played, "PLC recovery must exit after MAX_PLC_RECOVERY_SAMPLES");
     }
 }

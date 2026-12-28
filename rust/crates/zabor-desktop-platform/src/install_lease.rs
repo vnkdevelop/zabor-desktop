@@ -80,7 +80,7 @@ pub fn register_hybrid_setup_close(window: usize, close: impl Fn() + 'static) ->
 }
 
 pub fn close_installed_hybrid() -> Result<(), &'static str> {
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM, TRUE, WPARAM};
@@ -89,20 +89,43 @@ pub fn close_installed_hybrid() -> Result<(), &'static str> {
     const ERROR: &str = "hybrid-setup-close-failed";
 
     let deadline = Instant::now() + Duration::from_secs(25);
-    let expected = crate::install_handoff::hybrid_install_root()?.join("zabor-hybrid.exe");
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).share_mode(1).custom_flags(0x00200000);
-    let image = options.open(&expected).map_err(|_| ERROR)?;
-    if !single_link_file(&image) { return Err(ERROR); }
+    let mut targets: Vec<PathBuf> = Vec::new();
+    if let Ok(root) = crate::install_handoff::hybrid_install_root() {
+        targets.push(root.join("ZABOR.exe"));
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        let candidate = PathBuf::from(pf).join("ZABOR").join("ZABOR.exe");
+        if !targets.iter().any(|existing| existing.as_os_str().eq_ignore_ascii_case(candidate.as_os_str())) {
+            targets.push(candidate);
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        targets.push(PathBuf::from(&local).join("Programs").join("ZABOR").join("zabor-hybrid.exe"));
+        targets.push(PathBuf::from(&local).join("Programs").join("ZABOR").join("ZABOR.exe"));
+        targets.push(PathBuf::from(&local).join("Programs").join("ZABOR Hybrid Private").join("zabor-hybrid-private.exe"));
+    }
+
+    let is_target_image = |image: &std::path::Path| -> bool {
+        if targets.iter().any(|t| t.as_os_str().eq_ignore_ascii_case(image.as_os_str())) {
+            return true;
+        }
+        matches!(
+            image.file_name().and_then(|n| n.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("zabor.exe" | "zabor-desktop.exe" | "zabor-hybrid.exe" | "zabor-hybrid-private.exe")
+        )
+    };
 
     unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
         let windows = unsafe { &mut *(data.0 as *mut Vec<(HWND, u32)>) };
-        let mut title = [0_u16; 32];
+        let mut title = [0_u16; 64];
         let length = unsafe { GetWindowTextW(window, &mut title) };
-        if length > 0 && title[..length as usize].iter().copied().eq("zabor".encode_utf16()) {
-            let mut pid = 0;
-            unsafe { GetWindowThreadProcessId(window, Some(&mut pid)); }
-            windows.push((window, pid));
+        if length > 0 {
+            let text = String::from_utf16_lossy(&title[..length as usize]);
+            if text.eq_ignore_ascii_case("zabor") {
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(window, Some(&mut pid)); }
+                windows.push((window, pid));
+            }
         }
         TRUE
     }
@@ -111,39 +134,73 @@ pub fn close_installed_hybrid() -> Result<(), &'static str> {
     unsafe { EnumWindows(Some(visit), LPARAM((&mut windows as *mut Vec<(HWND, u32)>) as isize)) }.map_err(|_| ERROR)?;
     let message = unsafe { RegisterWindowMessageW(w!("ZABOR.Hybrid.CloseForSetup")) };
     if message == 0 { return Err(ERROR); }
+    let mut handled_pids = std::collections::BTreeSet::new();
     for (window, pid) in windows {
+        if pid == 0 || pid == std::process::id() || handled_pids.contains(&pid) { continue; }
         let Ok(process) = ProcessExit::capture(pid) else { continue; };
-        if !process.identity().image.as_os_str().eq_ignore_ascii_case(expected.as_os_str()) { continue; }
+        if !is_target_image(&process.identity().image) { continue; }
         let mut current_pid = 0;
         unsafe { GetWindowThreadProcessId(window, Some(&mut current_pid)); }
         if current_pid != pid { continue; }
-        let mut class = [0_u16; 32];
+        let mut class = [0_u16; 64];
         let length = unsafe { GetClassNameW(window, &mut class) };
         if length <= 0 { continue; }
-        let class = &class[..length as usize];
-        if !class.iter().copied().eq("Tauri Window".encode_utf16())
-            && !class.iter().copied().eq("Window Class".encode_utf16()) { continue; }
-        let mut response = 0;
-        let delivered = unsafe { SendMessageTimeoutW(window, message, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, Some(&mut response)) };
-        if delivered.0 == 0 { continue; }
-        if response == 1 {
-            return process.wait_success(deadline.saturating_duration_since(Instant::now()));
+        let class_name = String::from_utf16_lossy(&class[..length as usize]);
+        let is_tauri_class = class_name == "Tauri Window" || class_name == "Window Class";
+        let is_electron_class = class_name == "Chrome_WidgetWin_1";
+        if !is_tauri_class && !is_electron_class { continue; }
+        handled_pids.insert(pid);
+        if is_tauri_class {
+            let mut response = 0;
+            let delivered = unsafe { SendMessageTimeoutW(window, message, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, Some(&mut response)) };
+            if delivered.0 != 0 && response == 1 {
+                let _ = process.wait_exited(deadline.saturating_duration_since(Instant::now()));
+                continue;
+            }
         }
-
-        unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.map_err(|_| ERROR)?;
-        match process.wait_exited(Duration::from_secs(8)) {
-            Ok(0) => return Ok(()),
-            Ok(_) => return Err(ERROR),
+        let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        match process.wait_exited(Duration::from_secs(5)) {
+            Ok(_) => continue,
             Err("private-update-original-process-still-running") => {}
-            Err(error) => return Err(error),
+            Err(_) => continue,
         }
-        let mut current_pid = 0;
-        unsafe { GetWindowThreadProcessId(window, Some(&mut current_pid)); }
-        if current_pid != pid || unsafe { IsWindowVisible(window) }.as_bool() {
-            return process.wait_success(deadline.saturating_duration_since(Instant::now()));
+        let _ = close_legacy_tray_process(&process);
+        let _ = process.wait_exited(deadline.saturating_duration_since(Instant::now()));
+    }
+    Ok(())
+}
+
+pub fn close_legacy_updater_splash() -> Result<(), &'static str> {
+    use std::time::Duration;
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, TRUE, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
+        let windows = unsafe { &mut *(data.0 as *mut Vec<(HWND, u32)>) };
+        let mut title = [0_u16; 64];
+        let length = unsafe { GetWindowTextW(window, &mut title) };
+        if length > 0 {
+            let text = String::from_utf16_lossy(&title[..length as usize]);
+            if text.eq_ignore_ascii_case("ZaborUpdater") {
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(window, Some(&mut pid)); }
+                windows.push((window, pid));
+            }
         }
-        close_legacy_tray_process(&process)?;
-        return process.wait_success(deadline.saturating_duration_since(Instant::now()));
+        TRUE
+    }
+
+    let mut windows = Vec::new();
+    unsafe { EnumWindows(Some(visit), LPARAM((&mut windows as *mut Vec<(HWND, u32)>) as isize)) }.map_err(|_| "hybrid-close-splash-failed")?;
+    for (window, pid) in windows {
+        if pid == 0 || pid == std::process::id() { continue; }
+        let Ok(process) = ProcessExit::capture(pid) else { continue; };
+        let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        if process.wait_exited(Duration::from_secs(2)).is_err() {
+            let _ = close_legacy_tray_process(&process);
+            let _ = process.wait_exited(Duration::from_secs(3));
+        }
     }
     Ok(())
 }

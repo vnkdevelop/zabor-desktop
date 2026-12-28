@@ -387,7 +387,7 @@ test('native availability does not promote remote metadata or fake MediaStreams 
   vm.runInNewContext(compiled, { exports, require: name => {
     if (name === 'react') return { useMemo: callback => callback(), useSyncExternalStore: (_subscribe, read) => read() };
     if (name === './stream-adapter') return { currentStreamSession: () => ({ state: () => snapshot }) };
-    if (name === './prototype') return { isPrivateNativePresentation: () => native };
+    if (name === './prototype') return { isHybridNativePresentation: () => native };
     throw new Error(name);
   } });
   let available = exports.useNativeStreamAvailability();

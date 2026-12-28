@@ -35,7 +35,7 @@ function fixture() {
       if (name === '../store/useAppStore') return { useAppStore: { getState: () => store, subscribe: callback => { storeListeners.add(callback); return () => storeListeners.delete(callback); } } };
       if (name === '../services/remoteControl') return { getWinVkCode: () => 65, RC_OP_START: 1 };
       if (name === '../i18n') return { default: { t: key => key } };
-      if (name === './prototype') return { isPrivateNativePresentation: () => true };
+      if (name === './prototype') return { isHybridNativePresentation: () => true };
       if (name === './rc-contract') return contract;
       if (name === './stream-contract') return streamContract;
       if (name === './stream-adapter') return { currentStreamSession: () => ({ state: () => streams }) };

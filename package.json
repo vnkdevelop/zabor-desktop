@@ -15,7 +15,7 @@
     "hybrid:standard:check": "node --test tests/hybrid-standard.test.mjs",
     "hybrid:legacy-update:check": "node --test tests/hybrid-legacy-updater.test.mjs",
     "hybrid:runtime:check": "node --test tests/hybrid-runtime-boundary.test.mjs",
-    "hybrid:account:check": "node --test tests/hybrid-account-client.test.mjs tests/hybrid-runtime-boundary.test.mjs tests/hybrid-account-acceptance.test.mjs tests/hybrid-private-startup.test.mjs tests/hybrid-startup-presentation.test.mjs",
+    "hybrid:account:check": "node --test tests/hybrid-account-client.test.mjs tests/hybrid-runtime-boundary.test.mjs tests/hybrid-account-acceptance.test.mjs tests/hybrid-startup.test.mjs tests/hybrid-startup-presentation.test.mjs",
     "hybrid:audio:check": "node --test tests/hybrid-audio-client.test.mjs",
     "test": "npm run hybrid:standard:check && npm run hybrid:account:check",
     "typecheck": "tsc --noEmit -p tsconfig.web.json",

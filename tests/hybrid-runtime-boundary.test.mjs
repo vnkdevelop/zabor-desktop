@@ -387,7 +387,6 @@ test('typed local source registration uses original capture identity and demand-
     assert.match(block, /Presentation \{ videos: &mut video_jobs, generation: &video_generation, sink: &video_sink, runtime: audio_runtime\.as_ref\(\)/);
     assert.match(block, /retirement: &mut local_video_retirement/);
   }
-  assert.match(source('src-tauri/src/private_startup.rs'), /Self::App \| Self::Minimized => Err\(Error::RuntimeAdaptersPending\)/);
 });
 
 test('picker and capture retirement wait for their exact native joins and retain IPC work without polling or reusing window IDs', () => {

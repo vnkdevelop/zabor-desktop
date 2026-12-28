@@ -6,7 +6,7 @@ import i18n from '../i18n';
 import { currentStreamSession } from './stream-adapter';
 import { sameStreamContext, sameStreamSource } from './stream-contract';
 import { invoke, isWindowHidden, subscribeWindowVisibility } from './platform';
-import { isPrivateNativePresentation } from './prototype';
+import { isHybridNativePresentation } from './prototype';
 import { nativeRemoteControl, nativeRemoteControlState, refreshNativeRemoteControl, releaseNativeRemoteControl } from './rc-adapter';
 import { resyncNativeRcRuntime } from './rc-runtime';
 import { readRcCleanup, readRcReference, sameRcContext, type RcContext } from './rc-contract';
@@ -41,7 +41,7 @@ function viewport(canvas: HTMLCanvasElement): [number, number, number, number] |
 
 export function useNativeRemoteControlSurface(root: RefObject<HTMLDivElement | null>, peer: string, fullscreen: boolean, local: boolean): void {
   useEffect(() => {
-    if (!isPrivateNativePresentation() || !fullscreen || local) return;
+    if (!isHybridNativePresentation() || !fullscreen || local) return;
     let alive = true;
     let intent = 0;
     let toggleHeld = false;

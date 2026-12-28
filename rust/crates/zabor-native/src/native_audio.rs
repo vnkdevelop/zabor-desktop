@@ -159,8 +159,14 @@ impl NativeAudio {
                         .diagnostics_period_us
                         .store(stats.period_us, Ordering::Release);
                     render_diag
+                        .diagnostics_render_min_period_us
+                        .store(stats.min_period_us, Ordering::Release);
+                    render_diag
                         .diagnostics_render_padding_us
                         .store(stats.target_padding_us, Ordering::Release);
+                    render_diag
+                        .diagnostics_render_late_write_us
+                        .store(stats.late_write_us, Ordering::Release);
                     render_diag
                         .diagnostics_render_sample_rate
                         .store(stats.sample_rate, Ordering::Release);
@@ -232,7 +238,18 @@ impl NativeAudio {
                                     .load(Ordering::Acquire),
                             ));
                         }
-                        if let Ok(item) = hq_rx.pop() {
+                        let mut dropped_backlog = false;
+                        while hq_rx.slots() > 4 {
+                            if hq_rx.pop().is_ok() {
+                                dropped_backlog = true;
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Ok(mut item) = hq_rx.pop() {
+                            if dropped_backlog {
+                                item.gap = true;
+                            }
                             let wait_us = item
                                 .at
                                 .elapsed()
@@ -314,12 +331,14 @@ impl NativeAudio {
                         capture_controls.clone(),
                         device_stop.clone(),
                     );
+                    let mut was_ull = false;
                     Ok(move |samples: &[f32], channels: usize, gap: bool| {
                         if capture_stop.is_cancelled() {
                             device_stop.cancel();
                             return;
                         }
                         if capture_controls.ultra_low_latency() {
+                            was_ull = true;
                             capture_controls
                                 .diagnostics_dsp_queue_wait_us
                                 .store(0, Ordering::Release);
@@ -346,6 +365,10 @@ impl NativeAudio {
                                 }
                             }
                             return;
+                        }
+                        if was_ull {
+                            ull_processor.on_exit_ull();
+                            was_ull = false;
                         }
                         if samples.len() > 960 {
                             return;
@@ -377,6 +400,9 @@ impl NativeAudio {
                     capture_diag
                         .diagnostics_capture_period_us
                         .store(stats.period_us, Ordering::Release);
+                    capture_diag
+                        .diagnostics_capture_min_period_us
+                        .store(stats.min_period_us, Ordering::Release);
                     capture_diag
                         .diagnostics_capture_quantum_samples
                         .store(stats.quantum_samples, Ordering::Release);

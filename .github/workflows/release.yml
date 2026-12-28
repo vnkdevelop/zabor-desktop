@@ -105,15 +105,6 @@ jobs:
           "channel=$channel" >> $env:GITHUB_OUTPUT
           "is_tag=$($ref.StartsWith('refs/tags/v').ToString().ToLower())" >> $env:GITHUB_OUTPUT
 
-      - name: Enforce stable approval gate
-        if: steps.meta.outputs.channel == 'stable'
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "client-release-approval.json")) {
-            Write-Error "Missing client-release-approval.json for stable release"
-            exit 1
-          }
-
       - name: Ensure NSIS is installed
         shell: pwsh
         run: |

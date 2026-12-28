@@ -103,7 +103,7 @@ if len(owners) != 1:
 owner = owners[0]
 cookie = user.GetPropW(owner, "ZABOR.Hybrid.FileDialog.Owner")
 if held_metadata:
-    database = fixture / "roaming" / "zabor-desktop-hybrid-private" / "native-profile" / "chat.sqlite3"
+    database = fixture / "roaming" / "zabor-desktop-hybrid" / "native-profile" / "chat.sqlite3"
     for selected in [database, *database.parents]:
         if selected.is_symlink() or selected.is_junction():
             raise SystemExit("owned-incoming-metadata-reparse-denied")
@@ -171,7 +171,7 @@ if len(dialogs) > 1:
     raise SystemExit("owned-file-dialog-ambiguous-window")
 if action == "inspect":
     saved = []
-    database = fixture / "roaming" / "zabor-desktop-hybrid-private" / "native-profile" / "chat.sqlite3"
+    database = fixture / "roaming" / "zabor-desktop-hybrid" / "native-profile" / "chat.sqlite3"
     if database.is_file() and not database.is_symlink():
         connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
         try:
@@ -196,7 +196,7 @@ else:
     source = fixture / ("owned-transfer-source.bin" if action == "select-transfer-source" else "owned-source.bin")
     if action in ("select-incoming-destination", "select-held-incoming-destination"):
         selected = fixture / ("owned-held.bin" if action == "select-held-incoming-destination" else "owned-incoming.bin")
-        database = fixture / "roaming" / "zabor-desktop-hybrid-private" / "native-profile" / "chat.sqlite3"
+        database = fixture / "roaming" / "zabor-desktop-hybrid" / "native-profile" / "chat.sqlite3"
         if not database.is_file() or database.is_symlink():
             raise SystemExit("owned-incoming-database-required")
         connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)

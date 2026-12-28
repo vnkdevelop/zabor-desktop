@@ -155,7 +155,7 @@ impl Runtime {
         staged.revalidate()?;
         let original = zabor_desktop_platform::install_lease::ProcessExit::current().map_err(|_| "hybrid-update-process-rejected")?;
         let installed = zabor_desktop_platform::install_handoff::hybrid_install_root().map_err(|_| "hybrid-update-storage-rejected")?;
-        if original.identity().image != installed.join("zabor-hybrid.exe") { return Err("hybrid-update-installed-owner-required"); }
+        if original.identity().image != installed.join("ZABOR.exe") { return Err("hybrid-update-installed-owner-required"); }
         let helper_path = self.directory.join("zabor-hybrid-updater.exe");
         let _namespace = hybrid_update::pin_directory(&installed)?;
         let mut options = OpenOptions::new();

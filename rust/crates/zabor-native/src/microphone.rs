@@ -21,7 +21,9 @@ const DEEPFILTER_LL_MODEL: &[u8] =
 #[cfg(feature = "neural-dsp")]
 const SILERO_VAD_MODEL: &[u8] =
     include_bytes!("../../../../src/renderer/public/silero_vad.onnx");
-const RNNOISE_FIXED_STRENGTH_DB: f32 = 19.0;
+const RNNOISE_FIXED_STRENGTH_DB: f32 = 30.0;
+const ULL_DTX_HANGOVER_SAMPLES: usize = 15_360;
+const ULL_DTX_MAX_PEAK: f32 = 0.004;
 
 pub fn audio_source() -> NativeAudioSource {
     NativeAudioSource::new(
@@ -58,22 +60,15 @@ fn build_hq_pipeline(profile: VoiceProfile) -> Result<Option<CausalHqPipeline>, 
                     .map_err(|_| MediaError::Microphone)?,
             ),
             #[cfg(feature = "neural-dsp")]
-            DenoiserKind::DeepFilterNet3 | DenoiserKind::DeepFilterNet3Ll => {
-                let beta = 0.015
-                    + 0.040
-                        * ((effective_strength - 5.0) / 25.0)
-                            .clamp(0.0, 1.0)
-                            .powi(2);
-                Box::new(
-                    zabor_dsp::denoiser::DeepFilterOrtDenoiser::from_bytes(
-                        DEEPFILTER_LL_MODEL,
-                        effective_strength,
-                        beta,
-                        "deepfilter-ll-ort",
-                    )
-                    .map_err(|_| MediaError::Microphone)?,
+            DenoiserKind::DeepFilterNet3 | DenoiserKind::DeepFilterNet3Ll => Box::new(
+                zabor_dsp::denoiser::DeepFilterOrtDenoiser::from_bytes(
+                    DEEPFILTER_LL_MODEL,
+                    effective_strength,
+                    0.0,
+                    "deepfilter-ll-ort",
                 )
-            }
+                .map_err(|_| MediaError::Microphone)?,
+            ),
             #[cfg(not(feature = "neural-dsp"))]
             _ => Box::new(NullDenoiser),
         }
@@ -111,6 +106,23 @@ pub struct MicProcessor {
     apm: Option<AudioProcessingModule>,
     ull_accum: [f32; FRAME_LEN],
     ull_accum_len: usize,
+    ull_tx_accum: [f32; FRAME_LEN],
+    ull_tx_accum_len: usize,
+    ull_last_tx_frame_len: usize,
+    ull_adpcm: zabor_dsp::adpcm::AdpcmEncoder,
+    ull_opus: Option<crate::media::ultra_voice::OpusUllEncoder>,
+    ull_prev_adpcm: [u8; 64],
+    ull_prev_adpcm_len: usize,
+    ull_prev_adpcm_epoch: u16,
+    ull_cached_peers: Vec<Arc<crate::media::ultra_voice::UllTxPeerHandle>>,
+    ull_peer_rev_atom: Option<Arc<std::sync::atomic::AtomicU64>>,
+    ull_seen_slot_rev: u64,
+    ull_seen_peer_rev: u64,
+    ull_dtx_quiet_samples: usize,
+    ull_dtx_paused: bool,
+    ull_dtx_repeats_left: u8,
+    #[cfg(windows)]
+    ull_timer_guard: Option<zabor_desktop_platform::mmcss::TimerResolutionGuard>,
     ull_only: bool,
     failed: bool,
     cpu_samples_us: [u32; 64],
@@ -166,6 +178,23 @@ impl MicProcessor {
             apm,
             ull_accum: [0.0; FRAME_LEN],
             ull_accum_len: 0,
+            ull_tx_accum: [0.0; FRAME_LEN],
+            ull_tx_accum_len: 0,
+            ull_last_tx_frame_len: 0,
+            ull_adpcm: zabor_dsp::adpcm::AdpcmEncoder::new(),
+            ull_opus: None,
+            ull_prev_adpcm: [0u8; 64],
+            ull_prev_adpcm_len: 0,
+            ull_prev_adpcm_epoch: 0,
+            ull_cached_peers: Vec::new(),
+            ull_peer_rev_atom: None,
+            ull_seen_slot_rev: 0,
+            ull_seen_peer_rev: 0,
+            ull_dtx_quiet_samples: 0,
+            ull_dtx_paused: false,
+            ull_dtx_repeats_left: 0,
+            #[cfg(windows)]
+            ull_timer_guard: None,
             ull_only: false,
             failed: false,
             cpu_samples_us: [0; 64],
@@ -204,6 +233,23 @@ impl MicProcessor {
             apm: None,
             ull_accum: [0.0; FRAME_LEN],
             ull_accum_len: 0,
+            ull_tx_accum: [0.0; FRAME_LEN],
+            ull_tx_accum_len: 0,
+            ull_last_tx_frame_len: 0,
+            ull_adpcm: zabor_dsp::adpcm::AdpcmEncoder::new(),
+            ull_opus: crate::media::ultra_voice::OpusUllEncoder::new(72_000),
+            ull_prev_adpcm: [0u8; 64],
+            ull_prev_adpcm_len: 0,
+            ull_prev_adpcm_epoch: 0,
+            ull_cached_peers: Vec::new(),
+            ull_peer_rev_atom: None,
+            ull_seen_slot_rev: 0,
+            ull_seen_peer_rev: 0,
+            ull_dtx_quiet_samples: 0,
+            ull_dtx_paused: false,
+            ull_dtx_repeats_left: 0,
+            #[cfg(windows)]
+            ull_timer_guard: None,
             ull_only: true,
             failed: false,
             cpu_samples_us: [0; 64],
@@ -224,6 +270,9 @@ impl MicProcessor {
         self.prev_out.fill(0.0);
         self.ull_accum.fill(0.0);
         self.ull_accum_len = 0;
+        self.ull_dtx_quiet_samples = 0;
+        self.ull_dtx_paused = false;
+        self.ull_dtx_repeats_left = 0;
         self.apm = (!self.ull_only && self.profile.echo_cancellation_enabled())
             .then(|| AudioProcessingModule::new(true, false, false, false));
         self.mixer.clear_reverse();
@@ -271,6 +320,12 @@ impl MicProcessor {
             if mode_switched || rebuild_hq {
                 self.cpu_idx = 0;
                 self.cpu_count = 0;
+                self.controls
+                    .diagnostics_denoiser_p50_us
+                    .store(0, Ordering::Release);
+                self.controls
+                    .diagnostics_denoiser_p99_us
+                    .store(0, Ordering::Release);
                 self.controls
                     .diagnostics_denoiser_max_us
                     .store(0, Ordering::Release);
@@ -394,6 +449,313 @@ impl MicProcessor {
         }
     }
 
+    pub fn on_exit_ull(&mut self) {
+        #[cfg(windows)]
+        {
+            self.ull_timer_guard = None;
+        }
+        crate::files::set_ull_file_pacing(false);
+        self.ull_tx_accum_len = 0;
+        self.ull_prev_adpcm_len = 0;
+        self.ull_last_tx_frame_len = 0;
+        self.ull_dtx_quiet_samples = 0;
+        self.ull_dtx_paused = false;
+        self.ull_dtx_repeats_left = 0;
+        self.ull_adpcm.reset();
+        self.ull_cached_peers.clear();
+        self.ull_peer_rev_atom = None;
+        self.ull_seen_slot_rev = 0;
+        self.ull_seen_peer_rev = 0;
+        self.controls
+            .ull_tx_active
+            .store(false, Ordering::Release);
+        self.controls
+            .ull_tx_all_peers_ready
+            .store(false, Ordering::Release);
+        self.controls
+            .set_transport_mode(zabor_core::TransportMode::Rtp10ms);
+        self.controls
+            .diagnostics_ull_tx_frame_samples
+            .store(0, Ordering::Release);
+        self.controls
+            .diagnostics_ull_tx_queue_samples
+            .store(0, Ordering::Release);
+        self.controls
+            .diagnostics_ull_tx_buffered_bytes
+            .store(0, Ordering::Release);
+        self.controls
+            .diagnostics_ull_p2p_rtt_us
+            .store(0, Ordering::Release);
+        self.controls
+            .diagnostics_ull_p2p_jitter_us
+            .store(0, Ordering::Release);
+        self.controls
+            .diagnostics_ull_route_kind
+            .store(0, Ordering::Release);
+    }
+
+    fn send_ull_inline(&mut self, samples: &[f32]) {
+        if !self.controls.voice_session_active.load(Ordering::Acquire) {
+            self.controls.ull_tx_active.store(false, Ordering::Release);
+            self.ull_dtx_quiet_samples = 0;
+            self.ull_dtx_paused = false;
+            if self.ull_tx_accum_len > 0
+                || self.ull_prev_adpcm_len > 0
+                || self.ull_last_tx_frame_len > 0
+            {
+                self.ull_tx_accum_len = 0;
+                self.ull_prev_adpcm_len = 0;
+                self.ull_last_tx_frame_len = 0;
+                self.ull_adpcm.reset();
+            }
+            #[cfg(windows)]
+            if self.ull_timer_guard.is_some() {
+                self.ull_timer_guard = None;
+            }
+            return;
+        }
+        self.controls.ull_tx_active.store(true, Ordering::Release);
+        #[cfg(windows)]
+        if self.ull_timer_guard.is_none() {
+            self.ull_timer_guard =
+                zabor_desktop_platform::mmcss::TimerResolutionGuard::acquire_1ms();
+        }
+        crate::files::set_ull_file_pacing(true);
+        let slot_rev = self.controls.ull_tx_peers_slot_rev();
+        let peer_rev_unchanged = self
+            .ull_peer_rev_atom
+            .as_ref()
+            .is_some_and(|a| a.load(Ordering::Acquire) == self.ull_seen_peer_rev);
+        if slot_rev != self.ull_seen_slot_rev
+            || !peer_rev_unchanged
+            || !self.ull_cached_peers.iter().all(|h| h.lifetime.is_alive())
+        {
+            self.controls.refresh_ull_tx_peers(
+                &mut self.ull_seen_slot_rev,
+                &mut self.ull_seen_peer_rev,
+                &mut self.ull_peer_rev_atom,
+                &mut self.ull_cached_peers,
+            );
+        }
+        let all_adpcm = !self.ull_cached_peers.is_empty()
+            && self.ull_cached_peers.iter().all(|h| h.supports_adpcm());
+        let target_cadence = self
+            .ull_cached_peers
+            .iter()
+            .map(|h| h.current_cadence())
+            .max_by_key(|c| c.samples_48k())
+            .unwrap_or(if all_adpcm {
+                zabor_dsp::jitter::FrameCadence::Ms2
+            } else {
+                zabor_dsp::jitter::FrameCadence::Ms2_5
+            });
+        let (send_cadence, send_codec) =
+            if all_adpcm && target_cadence == zabor_dsp::jitter::FrameCadence::Ms2 {
+                (
+                    zabor_dsp::jitter::FrameCadence::Ms2,
+                    zabor_dsp::jitter::UllCodec::Adpcm,
+                )
+            } else if target_cadence == zabor_dsp::jitter::FrameCadence::Ms2 {
+                (
+                    zabor_dsp::jitter::FrameCadence::Ms2_5,
+                    zabor_dsp::jitter::UllCodec::Opus,
+                )
+            } else {
+                (target_cadence, zabor_dsp::jitter::UllCodec::Opus)
+            };
+        let target_frame = send_cadence.samples_48k();
+        if self.ull_last_tx_frame_len != 0 && self.ull_last_tx_frame_len != target_frame {
+            self.ull_tx_accum_len = 0;
+            self.ull_prev_adpcm_len = 0;
+            self.ull_adpcm.reset();
+        }
+        self.ull_last_tx_frame_len = target_frame;
+        if self.ull_tx_accum_len + samples.len() > self.ull_tx_accum.len() {
+            let overflow = (self.ull_tx_accum_len + samples.len()) - self.ull_tx_accum.len();
+            if overflow >= self.ull_tx_accum_len {
+                self.ull_tx_accum_len = 0;
+            } else {
+                self.ull_tx_accum
+                    .copy_within(overflow..self.ull_tx_accum_len, 0);
+                self.ull_tx_accum_len -= overflow;
+            }
+        }
+        let copy_n = samples.len().min(self.ull_tx_accum.len() - self.ull_tx_accum_len);
+        self.ull_tx_accum[self.ull_tx_accum_len..self.ull_tx_accum_len + copy_n]
+            .copy_from_slice(&samples[..copy_n]);
+        self.ull_tx_accum_len += copy_n;
+        self.controls
+            .diagnostics_ull_tx_frame_samples
+            .store(target_frame as u32, Ordering::Release);
+        let mut encoded_buf = [0u8; 512];
+        while self.ull_tx_accum_len >= target_frame {
+            let now = Instant::now();
+            let epoch = self.controls.capture_epoch.load(Ordering::Acquire) as u16;
+            if epoch != self.ull_prev_adpcm_epoch {
+                self.ull_prev_adpcm_len = 0;
+                self.ull_prev_adpcm_epoch = epoch;
+                self.ull_adpcm.reset();
+            }
+            let mut mode = zabor_core::TransportMode::Rtp10ms;
+            let mut max_buffered = 0u64;
+            let mut encode_us = 0u32;
+            let mut any_sent = false;
+            let mut all_udp = true;
+            let mut all_ready = !self.ull_cached_peers.is_empty();
+            let encoded_len = if self.ull_cached_peers.is_empty() {
+                None
+            } else {
+                let encode_started = Instant::now();
+                let len = match send_codec {
+                    zabor_dsp::jitter::UllCodec::Adpcm => self
+                        .ull_adpcm
+                        .encode_block(&self.ull_tx_accum[..target_frame], &mut encoded_buf),
+                    zabor_dsp::jitter::UllCodec::Opus => {
+                        if self.ull_opus.is_none() {
+                            self.ull_opus = crate::media::ultra_voice::OpusUllEncoder::new(72_000);
+                        }
+                        self.ull_opus.as_ref().and_then(|enc| {
+                            enc.encode(&self.ull_tx_accum[..target_frame], send_cadence, &mut encoded_buf)
+                        })
+                    }
+                };
+                encode_us = encode_started
+                    .elapsed()
+                    .as_micros()
+                    .min(u128::from(u32::MAX)) as u32;
+                len
+            };
+            let prev_slice = if send_codec == zabor_dsp::jitter::UllCodec::Adpcm
+                && self.ull_prev_adpcm_len > 0
+            {
+                Some(&self.ull_prev_adpcm[..self.ull_prev_adpcm_len])
+            } else {
+                None
+            };
+            for peer in &self.ull_cached_peers {
+                let outcome = match encoded_len {
+                    Some(len) => peer.send_encoded(
+                        send_cadence,
+                        send_codec,
+                        &encoded_buf[..len],
+                        prev_slice,
+                        epoch,
+                        now,
+                    ),
+                    None => crate::media::ultra_voice::UllSendOutcome {
+                        decision: crate::media::ultra_voice::CadenceDecision::Drop,
+                        buffered_bytes: 0,
+                        via_udp: false,
+                    },
+                };
+                max_buffered = max_buffered.max(outcome.buffered_bytes);
+                match outcome.decision {
+                    crate::media::ultra_voice::CadenceDecision::Send(_) => {
+                        any_sent = true;
+                        if !outcome.via_udp {
+                            all_udp = false;
+                        }
+                        self.controls
+                            .diagnostics_ull_tx_packets_sent
+                            .fetch_add(1, Ordering::Relaxed);
+                        mode = if all_udp
+                            && send_cadence == zabor_dsp::jitter::FrameCadence::Ms2
+                            && send_codec == zabor_dsp::jitter::UllCodec::Adpcm
+                        {
+                            zabor_core::TransportMode::UdpAdpcm2ms
+                        } else {
+                            match (send_cadence, send_codec) {
+                                (
+                                    zabor_dsp::jitter::FrameCadence::Ms2,
+                                    zabor_dsp::jitter::UllCodec::Adpcm,
+                                ) => zabor_core::TransportMode::DataChannelAdpcm2ms,
+                                (zabor_dsp::jitter::FrameCadence::Ms2_5, _)
+                                | (zabor_dsp::jitter::FrameCadence::Ms2, _) => {
+                                    zabor_core::TransportMode::DataChannel2_5ms
+                                }
+                                (zabor_dsp::jitter::FrameCadence::Ms5, _) => {
+                                    zabor_core::TransportMode::DataChannel5ms
+                                }
+                                (zabor_dsp::jitter::FrameCadence::Ms10, _) => {
+                                    zabor_core::TransportMode::DataChannel10ms
+                                }
+                            }
+                        };
+                    }
+                    crate::media::ultra_voice::CadenceDecision::Drop => {
+                        all_ready = false;
+                        self.controls
+                            .diagnostics_ull_tx_packets_dropped
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    crate::media::ultra_voice::CadenceDecision::FallbackToRtp => {
+                        all_ready = false;
+                    }
+                }
+            }
+            if send_codec == zabor_dsp::jitter::UllCodec::Adpcm {
+                if any_sent {
+                    if let Some(len) = encoded_len {
+                        if len <= self.ull_prev_adpcm.len() {
+                            self.ull_prev_adpcm[..len].copy_from_slice(&encoded_buf[..len]);
+                            self.ull_prev_adpcm_len = len;
+                        }
+                    }
+                }
+            } else {
+                self.ull_prev_adpcm_len = 0;
+            }
+            self.controls
+                .ull_tx_all_peers_ready
+                .store(all_ready, Ordering::Release);
+            self.controls
+                .diagnostics_ull_tx_buffered_bytes
+                .store(max_buffered, Ordering::Release);
+            if encode_us > 0 {
+                self.controls
+                    .diagnostics_ull_tx_encode_us
+                    .store(encode_us, Ordering::Release);
+            }
+            self.controls.set_transport_mode(mode);
+            let rem = self.ull_tx_accum_len - target_frame;
+            self.ull_tx_accum.copy_within(target_frame..self.ull_tx_accum_len, 0);
+            self.ull_tx_accum_len = rem;
+        }
+        self.controls
+            .diagnostics_ull_tx_queue_samples
+            .store(self.ull_tx_accum_len as u32, Ordering::Release);
+    }
+
+    fn send_ull_dtx_pause(&mut self) {
+        if !self.controls.voice_session_active.load(Ordering::Acquire)
+            || self.ull_cached_peers.is_empty()
+        {
+            return;
+        }
+        let all_adpcm = self.ull_cached_peers.iter().all(|h| h.supports_adpcm());
+        let cadence = self
+            .ull_cached_peers
+            .iter()
+            .map(|h| h.current_cadence())
+            .max_by_key(|c| c.samples_48k())
+            .unwrap_or(if all_adpcm {
+                zabor_dsp::jitter::FrameCadence::Ms2
+            } else {
+                zabor_dsp::jitter::FrameCadence::Ms2_5
+            });
+        let codec = if all_adpcm && cadence == zabor_dsp::jitter::FrameCadence::Ms2 {
+            zabor_dsp::jitter::UllCodec::Adpcm
+        } else {
+            zabor_dsp::jitter::UllCodec::Opus
+        };
+        let epoch = self.controls.capture_epoch.load(Ordering::Acquire) as u16;
+        for peer in &self.ull_cached_peers {
+            peer.send_dtx_pause(cadence, codec, epoch);
+        }
+        self.ull_prev_adpcm_len = 0;
+        self.ull_adpcm.reset();
+    }
+
     pub fn process_ull_quantum(
         &mut self,
         samples: &[f32],
@@ -424,15 +786,75 @@ impl MicProcessor {
                 mono[i] = (sum / channels as f32).clamp(-1.0, 1.0);
             }
             self.ull.process_slice(&mut mono[..frames]);
+            let mut slice_peak = 0.0_f32;
             for s in &mut mono[..frames] {
                 let amplified = *s * gain;
                 *s = soft_limit_peak(amplified.abs(), 0.891, 0.995).copysign(amplified);
+                slice_peak = slice_peak.max(s.abs());
             }
-            self.controls.push_ull_tx_samples(&mono[..frames]);
+            self.record_cpu_us(started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
+            let frame_quiet = self.ull.is_quiet() && slice_peak < ULL_DTX_MAX_PEAK;
+            if frame_quiet {
+                self.ull_dtx_quiet_samples = self.ull_dtx_quiet_samples.saturating_add(frames);
+            } else {
+                self.ull_dtx_quiet_samples = 0;
+                self.ull_dtx_paused = false;
+                self.ull_dtx_repeats_left = 0;
+            }
+            let slot_rev_unchanged = self.controls.ull_tx_peers_slot_rev() == self.ull_seen_slot_rev;
+            let peer_rev_unchanged = self
+                .ull_peer_rev_atom
+                .as_ref()
+                .is_some_and(|a| a.load(Ordering::Acquire) == self.ull_seen_peer_rev);
+            let can_dtx_pause = self.ull_dtx_quiet_samples >= ULL_DTX_HANGOVER_SAMPLES
+                && self.ull_tx_accum_len == 0
+                && slot_rev_unchanged
+                && peer_rev_unchanged
+                && self.controls.voice_session_active.load(Ordering::Acquire)
+                && self.controls.ull_tx_all_peers_ready.load(Ordering::Acquire)
+                && !self.ull_cached_peers.is_empty()
+                && self
+                    .ull_cached_peers
+                    .iter()
+                    .all(|h| h.lifetime.is_alive() && h.peer_confirmed_ull.load(Ordering::Acquire));
+            if can_dtx_pause {
+                if !self.ull_dtx_paused {
+                    self.send_ull_dtx_pause();
+                    self.ull_dtx_paused = true;
+                    self.ull_dtx_repeats_left = 1;
+                } else if self.ull_dtx_repeats_left > 0 {
+                    self.send_ull_dtx_pause();
+                    self.ull_dtx_repeats_left -= 1;
+                }
+            } else {
+                self.ull_dtx_paused = false;
+                self.ull_dtx_repeats_left = 0;
+                self.send_ull_inline(&mono[..frames]);
+            }
         } else {
-            self.controls.push_ull_tx_samples(&mono[..frames]);
+            self.record_cpu_us(started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
+            self.ull_dtx_quiet_samples = 0;
+            if !self.ull_dtx_paused {
+                self.send_ull_dtx_pause();
+                self.ull_dtx_paused = true;
+                self.ull_dtx_repeats_left = 1;
+            } else if self.ull_dtx_repeats_left > 0 {
+                self.send_ull_dtx_pause();
+                self.ull_dtx_repeats_left -= 1;
+            }
+            if self.ull_tx_accum_len > 0
+                || self.ull_prev_adpcm_len > 0
+                || self.ull_last_tx_frame_len > 0
+            {
+                self.ull_tx_accum_len = 0;
+                self.ull_prev_adpcm_len = 0;
+                self.ull_last_tx_frame_len = 0;
+                self.ull_adpcm.reset();
+                self.controls
+                    .diagnostics_ull_tx_queue_samples
+                    .store(0, Ordering::Release);
+            }
         }
-        self.record_cpu_us(started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
         let take = frames.min(FRAME_LEN - self.ull_accum_len);
         self.ull_accum[self.ull_accum_len..self.ull_accum_len + take]
             .copy_from_slice(&mono[..take]);
@@ -653,7 +1075,7 @@ impl MicProcessor {
                 let amplified = *s * gain;
                 *s = soft_limit_peak(amplified.abs(), 0.891, 0.995).copysign(amplified);
             }
-            self.controls.push_ull_tx_samples(&output);
+            self.send_ull_inline(&output);
             let rms = frame_rms(&output);
             let db = (20.0 * rms.max(1e-6).log10()).clamp(-100.0, 0.0) as f32;
             MicMetrics {
@@ -671,12 +1093,12 @@ impl MicProcessor {
                 }
             };
             let elapsed_us = started.elapsed().as_micros() as u32;
-            if elapsed_us > 12_000 {
+            if elapsed_us > 18_000 {
                 self.consecutive_overruns = self.consecutive_overruns.saturating_add(1);
             } else {
                 self.consecutive_overruns = 0;
             }
-            let cpu_overload = elapsed_us > 25_000 || self.consecutive_overruns >= 3;
+            let cpu_overload = elapsed_us > 40_000 || self.consecutive_overruns >= 6;
             if fell_back || cpu_overload {
                 self.controls
                     .diagnostics_cpu_fallbacks

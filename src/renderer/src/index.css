@@ -17,6 +17,7 @@
   --z-primary-hover: 222 33 124;
   --z-primary-active: 173 26 97;
   --z-primary-text: 238 104 169;
+  --z-danger-text: 242 116 119;
 
   --z-glass-panel: rgb(var(--z-panel) / 0.72);
   --z-glass-modal: rgb(var(--z-panel) / 0.78);
@@ -92,8 +93,17 @@
   background-clip: padding-box;
 }
 
-.glass-field-danger {
-  box-shadow: 0 0 0 2px #DA373C;
+.glass-field-danger,
+.glass-field-danger:focus {
+  box-shadow: 0 0 0 2px #DA373C !important;
+}
+
+.glass-field-success {
+  box-shadow: inset 0 0 0 1px rgb(35 165 89 / 0.65);
+}
+
+.glass-field-success:focus {
+  box-shadow: 0 0 0 2px #23A559;
 }
 
 .glass-field-warning {

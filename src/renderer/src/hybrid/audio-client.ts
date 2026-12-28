@@ -13,6 +13,7 @@ export interface AudioLatencyDiagnostics {
   ullRxActive: boolean;
   captureCategory: string;
   capturePeriodMs: number;
+  captureMinPeriodMs: number;
   captureQuantumMs: number;
   captureSampleRate: number;
   captureResampling: boolean;
@@ -35,7 +36,11 @@ export interface AudioLatencyDiagnostics {
   ullTxPacketsDropped: number;
   ullRxPackets: number;
   ullRxPlcFrames: number;
+  ullRxFecRecovered: number;
   ullRxDecodeUs: number;
+  ullP2pRttMs: number;
+  ullP2pJitterMs: number;
+  ullRouteKind: string;
   peerLossPct: number;
   localRxLossPct: number;
   jitterTargetMs: number;
@@ -44,7 +49,9 @@ export interface AudioLatencyDiagnostics {
   activeVoiceLanes: number;
   renderCategory: string;
   wasapiPeriodMs: number;
+  renderMinPeriodMs: number;
   renderPaddingMs: number;
+  renderLateWriteMs: number;
   renderDelayMs: number;
   renderSampleRate: number;
   renderResampling: boolean;
@@ -138,6 +145,7 @@ function diagnostics(value: unknown): AudioLatencyDiagnostics {
     ullRxActive: flag(item.ullRxActive),
     captureCategory: text(item.captureCategory, 32),
     capturePeriodMs: number(item.capturePeriodMs, 0, 10000),
+    captureMinPeriodMs: number(item.captureMinPeriodMs, 0, 10000),
     captureQuantumMs: number(item.captureQuantumMs, 0, 10000),
     captureSampleRate: number(item.captureSampleRate, 0, 768000, true),
     captureResampling: flag(item.captureResampling),
@@ -160,7 +168,11 @@ function diagnostics(value: unknown): AudioLatencyDiagnostics {
     ullTxPacketsDropped: number(item.ullTxPacketsDropped, 0, Number.MAX_SAFE_INTEGER, true),
     ullRxPackets: number(item.ullRxPackets, 0, Number.MAX_SAFE_INTEGER, true),
     ullRxPlcFrames: number(item.ullRxPlcFrames, 0, Number.MAX_SAFE_INTEGER, true),
+    ullRxFecRecovered: number(item.ullRxFecRecovered, 0, Number.MAX_SAFE_INTEGER, true),
     ullRxDecodeUs: number(item.ullRxDecodeUs, 0, 10_000_000, true),
+    ullP2pRttMs: number(item.ullP2pRttMs, 0, 10000),
+    ullP2pJitterMs: number(item.ullP2pJitterMs, 0, 10000),
+    ullRouteKind: text(item.ullRouteKind, 32),
     peerLossPct: number(item.peerLossPct, 0, 100, true),
     localRxLossPct: number(item.localRxLossPct, 0, 100, true),
     jitterTargetMs: number(item.jitterTargetMs, 0, 10000),
@@ -169,7 +181,9 @@ function diagnostics(value: unknown): AudioLatencyDiagnostics {
     activeVoiceLanes: number(item.activeVoiceLanes, 0, 1024, true),
     renderCategory: text(item.renderCategory, 32),
     wasapiPeriodMs: number(item.wasapiPeriodMs, 0, 10000),
+    renderMinPeriodMs: number(item.renderMinPeriodMs, 0, 10000),
     renderPaddingMs: number(item.renderPaddingMs, 0, 10000),
+    renderLateWriteMs: number(item.renderLateWriteMs, 0, 10000),
     renderDelayMs: number(item.renderDelayMs, 0, 10000, true),
     renderSampleRate: number(item.renderSampleRate, 0, 768000, true),
     renderResampling: flag(item.renderResampling),

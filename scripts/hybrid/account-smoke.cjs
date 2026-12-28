@@ -1364,7 +1364,7 @@ async function persistentCase(fixture) {
   const ownedRoot = path.join(tempRoot, 'zabor-hybrid-persistent-' + fixtureId);
   fs.mkdirSync(ownedRoot);
   fs.writeFileSync(path.join(ownedRoot, 'owned.fixture'), fixtureId, { flag: 'wx' });
-  const namespace = 'zabor-desktop-hybrid-private';
+  const namespace = 'zabor-desktop-hybrid';
   const nativeRoot = path.join(ownedRoot, 'roaming', namespace, 'native-profile');
   const webviewRoot = path.join(ownedRoot, 'local', namespace, 'webview');
   const sessionFile = path.join(nativeRoot, 'session.enc');
@@ -1492,7 +1492,7 @@ async function persistentCase(fixture) {
     await first.client.evaluate('localStorage.setItem("owned-restart-probe","preserved")');
     const contention = spawnSync('cmd.exe', first.argv, { cwd: root, env: first.env, encoding: 'utf8', timeout: 15000 });
     assert.equal(contention.status, 1);
-    assert.ok((contention.stdout + contention.stderr).includes('private-hybrid-profile-in-use'));
+    assert.ok((contention.stdout + contention.stderr).includes('hybrid-profile-in-use'));
     assert.equal(fixture.methods.length, 0);
     await first.client.input(0, 'fixture'); await first.client.input(1, 'fixture-only'); await first.client.button(strings.auth.continue);
     await until(() => first.client.evaluate('document.body.innerText.includes("Fixture Channel") && !document.querySelector(".glass-modal input[type=password]")'), 'persistent original explicit login');

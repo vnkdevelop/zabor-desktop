@@ -37,7 +37,7 @@ async fn desktop_crash_worker() {
         "before-profile-disable" | "after-profile-disable" => false,
         _ => panic!("invalid owned crash phase"),
     };
-    let namespace = crate::private_startup::PROFILE_NAMESPACE;
+    let namespace = crate::hybrid_startup::PROFILE_NAMESPACE;
     let owner = crate::persistent_profile::Ownership::open(&root.join("roaming").join(namespace).join("native-profile"), &root.join("local").join(namespace).join("webview")).unwrap();
     let profile = owner.profile();
     let application = Arc::new(zabor_native::application::Application::start("http://127.0.0.1:9/zabor_v3".into(), Some(profile.clone()), Arc::new(|_| {}), Arc::new(|_| {})).unwrap());
@@ -57,7 +57,7 @@ async fn actual_process_exit_reopens_original_profile_and_recovers_each_run_prof
             let base = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Temp");
             let root = tempfile::Builder::new().prefix("zabor-hybrid-desktop-crash-").tempdir_in(base).unwrap();
             std::fs::write(root.path().join("owned-crash-fixture"), b"desktop-crash-v1").unwrap();
-            let namespace = crate::private_startup::PROFILE_NAMESPACE;
+            let namespace = crate::hybrid_startup::PROFILE_NAMESPACE;
             let profile_root = root.path().join("roaming").join(namespace).join("native-profile");
             let webview_root = root.path().join("local").join(namespace).join("webview");
             let persistent = crate::persistent_profile::Ownership::open(&profile_root, &webview_root).unwrap();

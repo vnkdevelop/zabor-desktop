@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
-import { PrivateUpdateClient } from '../src/renderer/src/hybrid/private-update-client.ts';
+import { HybridUpdateClient } from '../src/renderer/src/hybrid/hybrid-update-client.ts';
 
 function deferred() {
   let resolve, reject;
@@ -42,7 +42,7 @@ function fixture() {
   const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }, reportDiagnostics: true });
   assert.equal(compiled.diagnostics.length, 0);
   vm.runInNewContext(compiled.outputText, { exports, window, document, require: name => {
-    if (name === './private-update-client') return { PrivateUpdateClient };
+    if (name === './hybrid-update-client') return { HybridUpdateClient };
     assert.equal(name, './prototype');
     return { prototypeFacade: value => value, inactiveSubscription: () => () => {}, reportPrototypeError: error => errors.push(error), reportDesktopError: error => errors.push(error) };
   } });
@@ -119,7 +119,7 @@ test('ordinary one-click update never installs after download failure or retired
 test('private platform refresh rebinds the exact native desktop generation and rejects old visibility events', async () => {
   const f = fixture();
   let generation = 7;
-  const info = { ...f.info, mode: 'private-native' };
+  const info = { ...f.info, mode: 'hybrid-native' };
   f.setHandler(async (command, args) => {
     if (command === 'probe_info') return { ...info, desktop: { protocol: 1, generation } };
     if (command === 'desktop_state') return { protocol: 1, generation };
@@ -164,7 +164,7 @@ test('logout generation changing between desktop metadata and binding retries wi
 
 test('private null-generation close uses only process intent and never an unqualified session action', async () => {
   const f = fixture();
-  const info = { ...f.info, mode: 'private-native', desktop: { protocol: 1, generation: null } };
+  const info = { ...f.info, mode: 'hybrid-native', desktop: { protocol: 1, generation: null } };
   f.setHandler(async (command, args) => {
     if (command === 'probe_info') return info;
     if (command === 'desktop_state') return info.desktop;
@@ -183,7 +183,7 @@ test('private null-generation close uses only process intent and never an unqual
 
 test('private relay controls use authenticated account receipts instead of desktop stored booleans', async () => {
   const f = fixture(), seen = [], held = deferred();
-  const info = { ...f.info, mode: 'private-native' };
+  const info = { ...f.info, mode: 'hybrid-native' };
   f.setHandler(async (command, args) => {
     if (command === 'probe_info') return info;
     if (command === 'desktop_state') return info.desktop;
@@ -211,7 +211,7 @@ test('private relay controls use authenticated account receipts instead of deskt
 test('private relay refuses missing authority, false saves and held disposed receipts without desktop fallback', async () => {
   for (const mode of ['missing', 'false', 'disposed']) {
     const f = fixture(), held = deferred();
-    const info = { ...f.info, mode: 'private-native' };
+    const info = { ...f.info, mode: 'hybrid-native' };
     f.setHandler(async command => command === 'probe_info' ? info : info.desktop);
     const privacy = mode === 'missing' ? undefined : { getRelayOnly: async () => false, setRelayOnly: () => mode === 'false' ? Promise.resolve(false) : held.promise };
     const dispose = await f.installPlatform(info, undefined, privacy);
@@ -227,7 +227,7 @@ test('private relay refuses missing authority, false saves and held disposed rec
 test('held private rebind revokes old visibility and quit callback authority before new publication', async () => {
   const f = fixture(), held = deferred(), flushed = deferred();
   let generation = 7, holding = false;
-  const info = { ...f.info, mode: 'private-native' };
+  const info = { ...f.info, mode: 'hybrid-native' };
   f.setHandler(async (command, args) => {
     if (command === 'probe_info') return { ...info, desktop: { protocol: 1, generation } };
     if (command === 'desktop_state') return holding ? held.promise : { protocol: 1, generation };
@@ -253,7 +253,7 @@ test('held private rebind revokes old visibility and quit callback authority bef
 test('failed private binding never falls back to old desktop settings authority', async () => {
   const f = fixture();
   let failed = false;
-  const info = { ...f.info, mode: 'private-native' };
+  const info = { ...f.info, mode: 'hybrid-native' };
   f.setHandler(async (command, args) => {
     if (command === 'probe_info') return info;
     if (command === 'desktop_state') { if (failed) throw new Error('desktop-bind-failed'); return info.desktop; }
@@ -271,7 +271,7 @@ test('failed private binding never falls back to old desktop settings authority'
 test('disposed held refresh suppresses late desktop errors and keeps account subscription removed', async () => {
   const f = fixture(), held = deferred();
   let holding = false, changed, removed = 0;
-  const info = { ...f.info, mode: 'private-native' };
+  const info = { ...f.info, mode: 'hybrid-native' };
   f.setHandler(async command => {
     if (command === 'probe_info') return holding ? held.promise : info;
     return info.desktop;
@@ -285,8 +285,8 @@ test('disposed held refresh suppresses late desktop errors and keeps account sub
 
 test('private platform refresh uses native window metadata without prototype video counters or fixture flags', async () => {
   const f = fixture();
-  const info = { protocol: 1, mode: 'private-native', version: 'fixture', maximized: false, minimized: false,
-    runtimeInfo: { kind: 'private-native', startup: 'native-session-resume', profileNamespace: 'zabor-desktop-hybrid-private', credentialStorage: 'native-only' } };
+  const info = { protocol: 1, mode: 'hybrid-native', version: 'fixture', maximized: false, minimized: false,
+    runtimeInfo: { kind: 'hybrid-native', startup: 'native-session-resume', profileNamespace: 'zabor-desktop-hybrid', credentialStorage: 'native-only' } };
   let maximized = true, minimized = true;
   f.setHandler(async command => {
     assert.equal(command, 'probe_info');
@@ -412,7 +412,7 @@ test('private chat link facade fails closed on native failure or disposal withou
   const disposePrototype = await f.installPlatform(f.info);
   assert.equal(f.window.windowControls.openExternalUrl, undefined);
   disposePrototype();
-  const info = { ...f.info, mode: 'private-native' };
+  const info = { ...f.info, mode: 'hybrid-native' };
   f.setHandler(async (command, args) => {
     if (command === 'probe_info') return info;
     if (command === 'desktop_state') return info.desktop;
@@ -447,13 +447,13 @@ test('external link native effect stays inside original desktop lease and valida
   assert.match(native, /ExternalUrl::parse\(&url\)/);
   assert.match(native, /self\.dispatch\(Admission::Current, move \|ui\| ui\.open_external\(&url\)\)/);
   assert.match(registry, /self\.lease\.run\(false, move \|\| backend\.open_external\(url\)\)/);
-  assert.match(main, /Some\("open-external"\)[\s\S]*?!window\.app_handle\(\)\.state::<AccountMode>\(\)\.private_native/);
+  assert.match(main, /Some\("open-external"\)[\s\S]*?!window\.app_handle\(\)\.state::<AccountMode>\(\)\.hybrid_native/);
 });
 
 test('old private link click cannot dispatch through a replacement generation or accept a late retired result', async () => {
   const f = fixture(), held = deferred();
   let generation = 7, holding = false;
-  const info = { ...f.info, mode: 'private-native' };
+  const info = { ...f.info, mode: 'hybrid-native' };
   f.setHandler(async (command, args) => {
     if (command === 'probe_info') return holding ? held.promise : { ...info, desktop: { protocol: 1, generation } };
     if (command === 'desktop_state') return { protocol: 1, generation };
@@ -510,22 +510,22 @@ test('callback failure or disposed listener never fabricates before-quit acknowl
 
 test('private updater subscriptions publish native terminal state once and retire all late callbacks', async () => {
   const f = fixture();
-  const dispose = await f.installPlatform({ ...f.info, mode: 'private-native' });
+  const dispose = await f.installPlatform({ ...f.info, mode: 'hybrid-native' });
   const downloaded = [], errors = [];
   f.window.windowControls.onUpdateDownloaded(value => downloaded.push(value));
   f.window.windowControls.onUpdateError(error => errors.push(error));
-  const notify = f.listeners.get('hybrid-private-update-state');
+  const notify = f.listeners.get('hybrid-standard-update-state');
   const state = { status: 'downloaded', updateInfo: null, progress: null, error: null };
   notify({ payload: state });
   notify({ payload: state });
   assert.equal(downloaded.length, 1);
-  assert.equal(downloaded[0].filePath, 'private-native:staged-installer');
-  notify({ payload: { ...state, status: 'error', error: 'private-update-payload-mismatch' } });
-  assert.deepEqual(errors, ['private-update-payload-mismatch']);
+  assert.equal(downloaded[0].filePath, 'hybrid-native:staged-installer');
+  notify({ payload: { ...state, status: 'error', error: 'hybrid-update-payload-mismatch' } });
+  assert.deepEqual(errors, ['hybrid-update-payload-mismatch']);
   dispose();
   notify({ payload: { ...state, status: 'error', error: 'late' } });
-  assert.deepEqual(errors, ['private-update-payload-mismatch']);
-  assert.ok(f.removed.includes('hybrid-private-update-state'));
+  assert.deepEqual(errors, ['hybrid-update-payload-mismatch']);
+  assert.ok(f.removed.includes('hybrid-standard-update-state'));
 });
 
 test('native helper has no second profile writer registry subprocess or unowned shutdown path', () => {
@@ -536,7 +536,7 @@ test('native helper has no second profile writer registry subprocess or unowned 
   assert.ok(source.includes('preferences.local_save(&profile)'));
   assert.ok(source.includes('preferences.wait_local(receipt).await'));
   assert.ok(source.includes('let shutdown = self.owner.shutdown().await'));
-  assert.ok(source.includes('pub const AUTOSTART_VALUE_NAME: &str = "zabor-hybrid-private"'));
+  assert.ok(source.includes('pub const AUTOSTART_VALUE_NAME: &str = "ZABOR"'));
   assert.ok(source.includes(' --minimized'));
 });
 

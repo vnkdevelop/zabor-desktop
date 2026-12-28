@@ -65,14 +65,22 @@ pub fn version(value: &str) -> Result<semver::Version> {
 
 impl Manifest {
     pub fn validate(&self, current: &str) -> Result<()> {
+        let current_parsed = version(current)?;
         let candidate = version(&self.version)?;
-        if candidate <= version(current)? { return Err("hybrid-update-not-newer"); }
+        if candidate <= current_parsed { return Err("hybrid-update-not-newer"); }
         let expected_artifact = if candidate.pre.as_str().starts_with("beta.hybrid.") {
             format!("ZABOR-Hybrid-Setup-{}-x64.exe", self.version)
         } else {
             format!("ZABOR-Setup-{}-x64.exe", self.version)
         };
-        if self.manifest_version != 1 || self.identifier != "com.zabor.hybrid" || self.channel != "hybrid-beta"
+        let channel_ok = if current_parsed.pre.is_empty() {
+            candidate.pre.is_empty() && self.channel == "stable"
+        } else if candidate.pre.is_empty() {
+            self.channel == "stable"
+        } else {
+            self.channel == "beta" || self.channel == "hybrid-beta"
+        };
+        if self.manifest_version != 1 || self.identifier != "com.zabor.desktop" || !channel_ok
             || self.platform != "win32" || self.architecture != "x64" || self.data_schema != 1
             || self.minimum_data_schema != 1 || self.maximum_data_schema != 1
             || self.artifact.name != expected_artifact
@@ -144,8 +152,14 @@ pub async fn check(current: &str, cancel: &CancellationToken) -> Result<Option<R
         .map_err(|_| "hybrid-update-release-invalid")?;
     let releases = releases.as_array().filter(|releases| releases.len() <= 30).ok_or("hybrid-update-release-invalid")?;
     let selected = releases.iter().filter(|release| release["draft"] == false).filter_map(|release| {
+        if installed.pre.is_empty() && release["prerelease"] == true {
+            return None;
+        }
         let tag = release["tag_name"].as_str()?;
         let parsed = version(tag.strip_prefix('v')?).ok()?;
+        if installed.pre.is_empty() && !parsed.pre.is_empty() {
+            return None;
+        }
         (parsed > installed).then_some((parsed, release))
     }).max_by(|(left, _), (right, _)| left.cmp(right));
     let Some((target, release)) = selected else { return Ok(None); };
@@ -273,11 +287,12 @@ pub async fn download(release: Release, directory: &Path, cancel: &CancellationT
 }
 
 pub fn reset_local_data() -> Result<()> {
-    let native = PathBuf::from(std::env::var_os("APPDATA").ok_or("hybrid-reset-environment-rejected")?)
-        .join("zabor-desktop-hybrid/native-profile");
-    let webview = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("hybrid-reset-environment-rejected")?)
-        .join("zabor-desktop-hybrid/webview");
-    reset_roots(&[native, webview])
+    let roaming = PathBuf::from(std::env::var_os("APPDATA").ok_or("hybrid-reset-environment-rejected")?);
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("hybrid-reset-environment-rejected")?);
+    let native = roaming.join("zabor-desktop-hybrid/native-profile");
+    let webview = local.join("zabor-desktop-hybrid/webview");
+    let legacy = roaming.join("zabor-desktop");
+    reset_roots(&[native, webview, legacy])
 }
 
 fn reset_roots(roots: &[PathBuf]) -> Result<()> {
@@ -344,7 +359,7 @@ mod tests {
     use super::*;
 
     fn manifest() -> Manifest {
-        Manifest { manifest_version: 1, identifier: "com.zabor.hybrid".into(), channel: "hybrid-beta".into(),
+        Manifest { manifest_version: 1, identifier: "com.zabor.desktop".into(), channel: "hybrid-beta".into(),
             version: "3.7.2-beta.hybrid.2".into(), platform: "win32".into(), architecture: "x64".into(),
             data_schema: 1, minimum_data_schema: 1, maximum_data_schema: 1,
             artifact: Artifact { name: "ZABOR-Hybrid-Setup-3.7.2-beta.hybrid.2-x64.exe".into(), size: 7, sha256: "a".repeat(64) } }
@@ -356,14 +371,23 @@ mod tests {
         assert!(manifest.validate("3.7.2-beta.hybrid.1").is_ok());
         assert!(manifest.validate("3.7.2-beta.hybrid.2").is_err());
         let mut release_manifest = self::manifest();
+        release_manifest.channel = "stable".into();
         release_manifest.version = "4.0.1".into();
         release_manifest.artifact.name = "ZABOR-Setup-4.0.1-x64.exe".into();
         assert!(release_manifest.validate("4.0.0").is_ok());
         assert!(release_manifest.validate("4.0.1").is_err());
+        release_manifest.channel = "beta".into();
+        assert!(release_manifest.validate("4.0.0").is_err());
+        let mut beta_manifest = self::manifest();
+        beta_manifest.channel = "beta".into();
+        beta_manifest.version = "4.1.0-beta.1".into();
+        beta_manifest.artifact.name = "ZABOR-Setup-4.1.0-beta.1-x64.exe".into();
+        assert!(beta_manifest.validate("4.0.0").is_err());
+        assert!(beta_manifest.validate("4.0.0-beta.1").is_ok());
         for version in ["3.7.3", "3.7.2-beta.2", "3.7.2-private.2", "3.7.2-beta.hybrid.02", "3.7.2-beta.hybrid.2+other", "4.0.0-beta.0", "4.0.0+other"] {
             assert!(super::version(version).is_err());
         }
-        manifest.identifier = "com.zabor.desktop".into();
+        manifest.identifier = "com.zabor.hybrid".into();
         assert!(manifest.validate("3.7.2-beta.hybrid.1").is_err());
         manifest = self::manifest(); manifest.maximum_data_schema = 2;
         assert!(manifest.validate("3.7.2-beta.hybrid.1").is_err());

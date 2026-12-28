@@ -2,19 +2,22 @@ Unicode true
 Name "ZABOR"
 OutFile "${HYBRID_OUTPUT}"
 BrandingText "ZABOR ${HYBRID_VERSION}"
-RequestExecutionLevel user
+RequestExecutionLevel admin
 SetCompressor zlib
 CRCCheck force
 ManifestDPIAware true
 ManifestSupportedOS all
-InstallDir "$LOCALAPPDATA\Programs\ZABOR"
+InstallDir "$PROGRAMFILES64\ZABOR"
 ShowInstDetails nevershow
 ShowUninstDetails nevershow
 VIProductVersion "${HYBRID_NUMERIC_VERSION}"
 VIAddVersionKey "ProductName" "ZABOR"
-VIAddVersionKey "FileDescription" "ZABOR setup"
+VIAddVersionKey "FileDescription" "ZABOR - Разговорчики"
+VIAddVersionKey "CompanyName" "vnkdevelop"
 VIAddVersionKey "FileVersion" "${HYBRID_VERSION}"
-VIAddVersionKey "LegalCopyright" "ZABOR"
+VIAddVersionKey "ProductVersion" "${HYBRID_VERSION}"
+VIAddVersionKey "LegalCopyright" "Copyright © 2026 ZABOR"
+VIAddVersionKey "Comments" "ZABOR - Разговорчики"
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "FileFunc.nsh"
@@ -31,7 +34,7 @@ VIAddVersionKey "LegalCopyright" "ZABOR"
 Page custom HybridDataPage HybridDataLeave
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TEXT "$(HybridFinished)"
-!define MUI_FINISHPAGE_RUN "$INSTDIR\zabor-hybrid.exe"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\ZABOR.exe"
 !define MUI_FINISHPAGE_RUN_FUNCTION HybridLaunch
 !define MUI_FINISHPAGE_RUN_TEXT "$(HybridRun)"
 !define MUI_FINISHPAGE_NOREBOOTSUPPORT
@@ -52,8 +55,6 @@ LangString HybridBusy ${LANG_RUSSIAN} "Не удалось освободить 
 LangString HybridBusy ${LANG_ENGLISH} "Could not free the ZABOR installation. Close the app or any other setup wizard and try again."
 LangString HybridCollision ${LANG_RUSSIAN} "Папка установки ZABOR содержит посторонние файлы или находится по небезопасному пути."
 LangString HybridCollision ${LANG_ENGLISH} "The ZABOR installation folder contains unrelated files or its path is unsafe."
-LangString HybridLegacyLocation ${LANG_RUSSIAN} "Предыдущая версия ZABOR установлена в другой папке. Удалите её через параметры Windows, затем снова запустите установщик."
-LangString HybridLegacyLocation ${LANG_ENGLISH} "An earlier version of ZABOR is installed in another folder. Uninstall it from Windows Settings, then run setup again."
 LangString HybridRequirements ${LANG_RUSSIAN} "Требуются Windows 10/11 x64 и Microsoft WebView2 Runtime 120 или новее. Автоматическая установка WebView2 не завершилась. Проверьте подключение к интернету и повторите установку."
 LangString HybridRequirements ${LANG_ENGLISH} "Windows 10/11 x64 and Microsoft WebView2 Runtime 120 or newer are required. Automatic WebView2 installation did not complete. Check your internet connection and run setup again."
 LangString HybridWebviewInstalling ${LANG_RUSSIAN} "Устанавливается Microsoft WebView2 Runtime…"
@@ -71,6 +72,9 @@ LangString HybridDataExplain ${LANG_ENGLISH} "You can keep your saved account, s
 LangString HybridDataConfirm ${LANG_RUSSIAN} "Удалить локальные данные пользователя? Сохранённый вход, настройки и локальная история будут очищены."
 LangString HybridDataConfirm ${LANG_ENGLISH} "Delete local user data? Saved sign-in, settings, and local history will be cleared."
 Var UpdateMode
+Var LegacyUpdate
+Var ForceRun
+Var AppLaunched
 Var KeepData
 Var HasExistingData
 Var DataCheckbox
@@ -90,7 +94,151 @@ Var WebviewResult
 Var VersionBuffer
 Var CheckedHandle
 Var InformationBuffer
+Var LegacyCmd
+Var LegacyDir
+Var LegacyExit
+Var InstallSizeKB
 !include "${HYBRID_INCLUDE}"
+
+!macro CleanupLegacyInstallations
+  SetRegView 64
+  ClearErrors
+  ReadRegStr $LegacyCmd HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\78907a04-78f9-5572-a0a0-b54021659577" "QuietUninstallString"
+  ReadRegStr $LegacyDir HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\78907a04-78f9-5572-a0a0-b54021659577" "InstallLocation"
+  StrCmp $LegacyCmd "" 0 +4
+  ReadRegStr $LegacyCmd HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\78907a04-78f9-5572-a0a0-b54021659577" "UninstallString"
+  StrCmp $LegacyCmd "" electron_hklm_guid_done
+  StrCpy $LegacyCmd '$LegacyCmd /S'
+  StrCmp $LegacyDir "" 0 +2
+  StrCpy $LegacyCmd '$LegacyCmd --keep-app-data'
+  StrCmp $LegacyDir "" +2 0
+  StrCpy $LegacyCmd '$LegacyCmd --keep-app-data _?=$LegacyDir'
+  ExecWait '$LegacyCmd' $LegacyExit
+  Sleep 500
+  electron_hklm_guid_done:
+  DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\78907a04-78f9-5572-a0a0-b54021659577"
+
+  ClearErrors
+  ReadRegStr $LegacyCmd HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\78907a04-78f9-5572-a0a0-b54021659577" "QuietUninstallString"
+  ReadRegStr $LegacyDir HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\78907a04-78f9-5572-a0a0-b54021659577" "InstallLocation"
+  StrCmp $LegacyCmd "" 0 +4
+  ReadRegStr $LegacyCmd HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\78907a04-78f9-5572-a0a0-b54021659577" "UninstallString"
+  StrCmp $LegacyCmd "" electron_hkcu_guid_done
+  StrCpy $LegacyCmd '$LegacyCmd /S'
+  StrCmp $LegacyDir "" 0 +2
+  StrCpy $LegacyCmd '$LegacyCmd --keep-app-data'
+  StrCmp $LegacyDir "" +2 0
+  StrCpy $LegacyCmd '$LegacyCmd --keep-app-data _?=$LegacyDir'
+  ExecWait '$LegacyCmd' $LegacyExit
+  Sleep 500
+  electron_hkcu_guid_done:
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\78907a04-78f9-5572-a0a0-b54021659577"
+
+  ClearErrors
+  ReadRegStr $LegacyCmd HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZABOR" "QuietUninstallString"
+  ReadRegStr $LegacyDir HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZABOR" "InstallLocation"
+  StrCmp $LegacyCmd "" 0 +4
+  ReadRegStr $LegacyCmd HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZABOR" "UninstallString"
+  StrCmp $LegacyCmd "" electron_hklm_name_done
+  StrCpy $LegacyCmd '$LegacyCmd /S'
+  StrCmp $LegacyDir "" 0 +2
+  StrCpy $LegacyCmd '$LegacyCmd --keep-app-data'
+  StrCmp $LegacyDir "" +2 0
+  StrCpy $LegacyCmd '$LegacyCmd --keep-app-data _?=$LegacyDir'
+  ExecWait '$LegacyCmd' $LegacyExit
+  Sleep 500
+  electron_hklm_name_done:
+  DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZABOR"
+
+  ClearErrors
+  ReadRegStr $LegacyCmd HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZABOR" "QuietUninstallString"
+  ReadRegStr $LegacyDir HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZABOR" "InstallLocation"
+  StrCmp $LegacyCmd "" 0 +4
+  ReadRegStr $LegacyCmd HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZABOR" "UninstallString"
+  StrCmp $LegacyCmd "" electron_hkcu_name_done
+  StrCpy $LegacyCmd '$LegacyCmd /S'
+  StrCmp $LegacyDir "" 0 +2
+  StrCpy $LegacyCmd '$LegacyCmd --keep-app-data'
+  StrCmp $LegacyDir "" +2 0
+  StrCpy $LegacyCmd '$LegacyCmd --keep-app-data _?=$LegacyDir'
+  ExecWait '$LegacyCmd' $LegacyExit
+  Sleep 500
+  electron_hkcu_name_done:
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ZABOR"
+
+  IfFileExists "$INSTDIR\.hybrid-owner" clean_pf_check_owner clean_pf_leftovers
+  clean_pf_check_owner:
+  ClearErrors
+  FileOpen $OwnerFile "$INSTDIR\.hybrid-owner" r
+  IfErrors clean_pf_leftovers
+  FileRead $OwnerFile $OwnerValue
+  FileClose $OwnerFile
+  StrCmpS $OwnerValue "com.zabor.desktop" clean_pf_done clean_pf_leftovers
+  clean_pf_leftovers:
+  IfFileExists "$INSTDIR\Uninstall ZABOR.exe" 0 +2
+  ExecWait '$\"$INSTDIR\Uninstall ZABOR.exe$\" /allusers /S --keep-app-data _?=$INSTDIR' $LegacyExit
+  Delete "$INSTDIR\Uninstall ZABOR.exe"
+  Delete "$INSTDIR\uninstallerIcon.ico"
+  Delete "$INSTDIR\ZABOR.exe"
+  Delete "$INSTDIR\chrome_100_percent.pak"
+  Delete "$INSTDIR\chrome_200_percent.pak"
+  Delete "$INSTDIR\d3dcompiler_47.dll"
+  Delete "$INSTDIR\ffmpeg.dll"
+  Delete "$INSTDIR\icudtl.dat"
+  Delete "$INSTDIR\libEGL.dll"
+  Delete "$INSTDIR\libGLESv2.dll"
+  Delete "$INSTDIR\LICENSE.electron.txt"
+  Delete "$INSTDIR\LICENSES.chromium.html"
+  Delete "$INSTDIR\resources.pak"
+  Delete "$INSTDIR\snapshot_blob.bin"
+  Delete "$INSTDIR\v8_context_snapshot.bin"
+  Delete "$INSTDIR\vk_swiftshader.dll"
+  Delete "$INSTDIR\vk_swiftshader_icd.json"
+  Delete "$INSTDIR\vulkan-1.dll"
+  Delete "$INSTDIR\dxcompiler.dll"
+  Delete "$INSTDIR\dxil.dll"
+  Delete "$INSTDIR\dxwebsetup.exe"
+  RMDir /r "$INSTDIR\locales"
+  RMDir /r "$INSTDIR\resources"
+  RMDir /r "$INSTDIR\swiftshader"
+  RMDir "$INSTDIR"
+  clean_pf_done:
+
+  ReadRegStr $LegacyDir HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid" "InstallLocation"
+  StrCmp $LegacyDir "" 0 +2
+  StrCpy $LegacyDir "$LOCALAPPDATA\Programs\ZABOR"
+  IfFileExists "$LegacyDir\Uninstall.exe" 0 +3
+  ExecWait '$\"$LegacyDir\Uninstall.exe$\" /S _?=$LegacyDir' $LegacyExit
+  Sleep 300
+  Delete "$LegacyDir\Uninstall.exe"
+  Delete "$LegacyDir\.hybrid-owner"
+  RMDir "$LegacyDir"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid"
+
+  ReadRegStr $LegacyDir HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid.private" "InstallLocation"
+  StrCmp $LegacyDir "" 0 +2
+  StrCpy $LegacyDir "$LOCALAPPDATA\Programs\ZABOR Hybrid Private"
+  IfFileExists "$LegacyDir\Uninstall.exe" 0 +3
+  ExecWait '$\"$LegacyDir\Uninstall.exe$\" /S _?=$LegacyDir' $LegacyExit
+  Sleep 300
+  Delete "$LegacyDir\Uninstall.exe"
+  Delete "$LegacyDir\.hybrid-owner"
+  RMDir "$LegacyDir"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid.private"
+
+  SetShellVarContext all
+  Delete "$SMPROGRAMS\ZABOR (legacy dsp).lnk"
+  SetShellVarContext current
+  Delete "$SMPROGRAMS\ZABOR (legacy dsp).lnk"
+  Delete "$DESKTOP\ZABOR.lnk"
+  Delete "$SMPROGRAMS\ZABOR.lnk"
+  SetShellVarContext all
+
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "zabor-hybrid"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "zabor-desktop"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "electron.app.ZABOR"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ZABOR"
+!macroend
 
 !macro HybridSafety PREFIX
 Function ${PREFIX}TryInstallLease
@@ -174,8 +322,8 @@ Function ${PREFIX}CheckRegularFile
   check_file_ready:
 FunctionEnd
 Function ${PREFIX}Initialize
-  SetShellVarContext current
   SetRegView 64
+  SetShellVarContext all
   System::Call 'kernel32::GetUserDefaultUILanguage() i .r9'
   IntOp $9 $9 & 0x3ff
   StrCpy $LANGUAGE ${LANG_ENGLISH}
@@ -184,9 +332,7 @@ Function ${PREFIX}Initialize
   !if "${PREFIX}" == "un."
     Call un.TryInstallLease
     StrCmp $InstallLease 0 init_busy
-  !endif
-  ReadRegStr $ExistingPath HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid" "InstallLocation"
-  !if "${PREFIX}" == "un."
+    ReadRegStr $ExistingPath HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "InstallLocation"
     StrCmp $ExistingPath "" init_collision
     StrCmpS $ExistingPath $INSTDIR 0 init_collision
     Call un.CheckPath
@@ -196,53 +342,40 @@ Function ${PREFIX}Initialize
     IfErrors init_collision
     FileRead $OwnerFile $OwnerValue
     FileClose $OwnerFile
-    StrCmpS $OwnerValue "com.zabor.hybrid" init_ready init_collision
+    StrCmpS $OwnerValue "com.zabor.desktop" init_ready init_collision
   !else
-    StrCpy $INSTDIR "$LOCALAPPDATA\Programs\ZABOR"
+    StrCpy $INSTDIR "$PROGRAMFILES64\ZABOR"
     StrCpy $HasExistingData 0
-    StrCmp $ExistingPath "" init_check_profiles
-    StrCmp $ExistingPath $INSTDIR 0 init_legacy_location
-    IfFileExists "$INSTDIR\*.*" 0 init_existing_missing
+    ReadRegStr $ExistingPath HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "InstallLocation"
+    StrCmp $ExistingPath "" +2
     StrCpy $HasExistingData 1
-    Call CheckPath
-    StrCpy $CheckPath "$INSTDIR\.hybrid-owner"
-    Call CheckRegularFile
-    FileOpen $OwnerFile "$INSTDIR\.hybrid-owner" r
-    IfErrors init_existing_corrupt
-    FileRead $OwnerFile $OwnerValue
-    FileClose $OwnerFile
-    StrCmpS $OwnerValue "com.zabor.hybrid" init_ready init_existing_corrupt
-    init_existing_missing:
-    StrCmp $UpdateMode 1 init_collision init_check_profiles
-    init_existing_corrupt:
-    StrCmp $UpdateMode 1 init_collision
-    init_check_profiles:
-    IfFileExists "$APPDATA\zabor-desktop-hybrid\native-profile\*.*" 0 +3
+    ReadRegStr $0 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\78907a04-78f9-5572-a0a0-b54021659577" "InstallLocation"
+    StrCmp $0 "" +2
     StrCpy $HasExistingData 1
-    Goto init_check_ready
-    IfFileExists "$LOCALAPPDATA\zabor-desktop-hybrid\webview\*.*" 0 init_check_ready
+    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid" "InstallLocation"
+    StrCmp $0 "" +2
     StrCpy $HasExistingData 1
-    init_check_ready:
-    StrCmp $UpdateMode 1 0 init_ready
-    Call CheckPath
-    StrCpy $CheckPath "$INSTDIR\.hybrid-owner"
-    Call CheckRegularFile
-    FileOpen $OwnerFile "$INSTDIR\.hybrid-owner" r
-    IfErrors init_collision
-    FileRead $OwnerFile $OwnerValue
-    FileClose $OwnerFile
-    StrCmpS $OwnerValue "com.zabor.hybrid" init_ready init_collision
-    init_legacy_location:
-    IfFileExists "$ExistingPath\*.*" 0 init_existing_missing
-    MessageBox MB_OK|MB_ICONSTOP "$(HybridLegacyLocation)" /SD IDOK
+    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid.private" "InstallLocation"
+    StrCmp $0 "" +2
+    StrCpy $HasExistingData 1
+    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\78907a04-78f9-5572-a0a0-b54021659577" "InstallLocation"
+    StrCmp $0 "" +2
+    StrCpy $HasExistingData 1
+    SetShellVarContext current
+    IfFileExists "$APPDATA\zabor-desktop\*.*" 0 +2
+    StrCpy $HasExistingData 1
+    IfFileExists "$APPDATA\zabor-desktop-hybrid\native-profile\*.*" 0 +2
+    StrCpy $HasExistingData 1
+    IfFileExists "$LOCALAPPDATA\zabor-desktop-hybrid\webview\*.*" 0 +2
+    StrCpy $HasExistingData 1
+    SetShellVarContext all
+    Goto init_ready
+  !endif
+  !if "${PREFIX}" == "un."
+    init_collision:
+    MessageBox MB_OK|MB_ICONSTOP "$(HybridCollision)" /SD IDOK
     SetErrorLevel 1
     Quit
-  !endif
-  init_collision:
-  MessageBox MB_OK|MB_ICONSTOP "$(HybridCollision)" /SD IDOK
-  SetErrorLevel 1
-  Quit
-  !if "${PREFIX}" == "un."
     init_busy:
     MessageBox MB_OK|MB_ICONSTOP "$(HybridBusy)" /SD IDOK
     SetErrorLevel 1
@@ -255,11 +388,27 @@ FunctionEnd
 !insertmacro HybridSafety "un."
 Function .onInit
   StrCpy $UpdateMode 0
+  StrCpy $LegacyUpdate 0
+  StrCpy $ForceRun 0
+  StrCpy $AppLaunched 0
   StrCpy $KeepData 1
   ${GetParameters} $0
   ${GetOptions} $0 "/UPDATE" $1
   IfErrors +2
   StrCpy $UpdateMode 1
+  ${GetOptions} $0 "--updated" $1
+  IfErrors +3
+  StrCpy $UpdateMode 1
+  StrCpy $LegacyUpdate 1
+  ${GetOptions} $0 "--force-run" $1
+  IfErrors +2
+  StrCpy $ForceRun 1
+  ${GetOptions} $0 "--keep-app-data" $1
+  IfErrors +2
+  StrCpy $KeepData 1
+  ${GetOptions} $0 "--delete-app-data" $1
+  IfErrors +2
+  StrCpy $KeepData 0
   ${If} $UpdateMode == 1
     SetAutoClose true
   ${EndIf}
@@ -379,7 +528,7 @@ Function HybridValidateInstallDirectory
   IfErrors dir_collision
   FileRead $OwnerFile $OwnerValue
   FileClose $OwnerFile
-  StrCmpS $OwnerValue "com.zabor.hybrid" dir_ready dir_collision
+  StrCmpS $OwnerValue "com.zabor.desktop" dir_ready dir_collision
   dir_next:
   ClearErrors
   FindNext $SearchHandle $SearchEntry
@@ -394,35 +543,36 @@ Function HybridValidateInstallDirectory
   Quit
   dir_ready:
 FunctionEnd
-Function HybridAcquireInstallLease
-  Call TryInstallLease
-  StrCmp $InstallLease 0 0 acquired
-  StrCmp $UpdateMode 1 busy
+Function HybridCloseRunning
   InitPluginsDir
   File "/oname=$PLUGINSDIR\zabor-hybrid-close.exe" "${HYBRID_UPDATER}"
   StrCpy $0 1
   ClearErrors
   ExecWait '$\"$PLUGINSDIR\zabor-hybrid-close.exe$\" --close-installed-hybrid' $0
-  IfErrors close_failed
+  IfErrors close_done
   Delete "$PLUGINSDIR\zabor-hybrid-close.exe"
-  StrCmp $0 0 0 busy
+  close_done:
+FunctionEnd
+Function HybridAcquireInstallLease
   Call TryInstallLease
   StrCmp $InstallLease 0 0 acquired
-  busy:
+  Call HybridCloseRunning
+  Call TryInstallLease
+  StrCmp $InstallLease 0 0 acquired
   MessageBox MB_OK|MB_ICONSTOP "$(HybridBusy)" /SD IDOK
   SetErrorLevel 1
   Quit
-  close_failed:
-  Delete "$PLUGINSDIR\zabor-hybrid-close.exe"
-  Goto busy
   acquired:
 FunctionEnd
 Section "zabor"
   ClearErrors
-  StrCpy $INSTDIR "$LOCALAPPDATA\Programs\ZABOR"
+  SetRegView 64
+  SetShellVarContext all
+  StrCpy $INSTDIR "$PROGRAMFILES64\ZABOR"
+  Call HybridCloseRunning
+  !insertmacro CleanupLegacyInstallations
   Call HybridValidateInstallDirectory
   Call HybridAcquireInstallLease
-  Call HybridValidateInstallDirectory
   Call HybridEnsureWebview
   ClearErrors
   Call CheckPath
@@ -448,38 +598,60 @@ Section "zabor"
   data_preserved:
   ClearErrors
   FileOpen $OwnerFile "$INSTDIR\.hybrid-owner" w
-  FileWrite $OwnerFile "com.zabor.hybrid"
+  FileWrite $OwnerFile "com.zabor.desktop"
   FileClose $OwnerFile
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  CreateShortcut "$DESKTOP\ZABOR.lnk" "$INSTDIR\zabor-hybrid.exe" "" "$INSTDIR\zabor-hybrid.exe" 0
-  CreateShortcut "$SMPROGRAMS\ZABOR.lnk" "$INSTDIR\zabor-hybrid.exe" "" "$INSTDIR\zabor-hybrid.exe" 0
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid" "DisplayName" "ZABOR"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid" "DisplayVersion" "${HYBRID_VERSION}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid" "DisplayIcon" "$INSTDIR\zabor-hybrid.exe"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid" "QuietUninstallString" '$\"$INSTDIR\Uninstall.exe$\" /S'
-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid" "NoModify" 1
-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid" "NoRepair" 1
+  SetShellVarContext all
+  CreateShortcut "$DESKTOP\ZABOR.lnk" "$INSTDIR\ZABOR.exe" "" "$INSTDIR\ZABOR.exe" 0 SW_SHOWNORMAL "" "ZABOR - Разговорчики"
+  CreateShortcut "$SMPROGRAMS\ZABOR.lnk" "$INSTDIR\ZABOR.exe" "" "$INSTDIR\ZABOR.exe" 0 SW_SHOWNORMAL "" "ZABOR - Разговорчики"
+  ${GetSize} "$INSTDIR" "/S=0K" $InstallSizeKB $1 $2
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "DisplayName" "ZABOR ${HYBRID_VERSION}"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "DisplayVersion" "${HYBRID_VERSION}"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "Publisher" "vnkdevelop"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "Comments" "ZABOR - Разговорчики"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "DisplayIcon" "$INSTDIR\ZABOR.exe"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "QuietUninstallString" '$\"$INSTDIR\Uninstall.exe$\" /S'
+  WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "NoModify" 1
+  WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "NoRepair" 1
+  WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop" "EstimatedSize" $InstallSizeKB
   IfErrors install_failed
+  IfSilent 0 install_ready
+  StrCmp $UpdateMode 1 silent_launch
+  StrCmp $ForceRun 1 silent_launch install_ready
+  silent_launch:
+  Call HybridLaunch
+  install_ready:
   SetErrorLevel 0
-  Goto install_ready
+  Goto section_done
   install_failed:
   SetErrorLevel 1
   Abort
-  install_ready:
+  section_done:
 SectionEnd
 Function HybridLaunch
+  StrCmp $AppLaunched 1 launch_done
+  StrCpy $AppLaunched 1
   System::Call 'kernel32::CloseHandle(p $InstallLease)'
   StrCpy $InstallLease 0
+  StrCmp $LegacyUpdate 1 0 launch_exec
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\zabor-hybrid-splash.exe" "${HYBRID_UPDATER}"
+  ExecWait '$\"$PLUGINSDIR\zabor-hybrid-splash.exe$\" --close-legacy-splash' $0
+  Delete "$PLUGINSDIR\zabor-hybrid-splash.exe"
+  launch_exec:
   SetOutPath "$INSTDIR"
-  Exec '$\"$INSTDIR\zabor-hybrid.exe$\"'
+  Exec '$\"$WINDIR\explorer.exe$\" $\"$INSTDIR\ZABOR.exe$\"'
+  launch_done:
 FunctionEnd
 Function .onGUIEnd
   System::Call 'kernel32::CloseHandle(p $InstallLease)'
 FunctionEnd
 Section "Uninstall"
   ClearErrors
+  SetRegView 64
+  SetShellVarContext all
   Call un.CheckPath
   SetDetailsPrint none
   !insertmacro HybridRemove
@@ -493,7 +665,12 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   Delete "$DESKTOP\ZABOR.lnk"
   Delete "$SMPROGRAMS\ZABOR.lnk"
+  SetShellVarContext current
+  Delete "$DESKTOP\ZABOR.lnk"
+  Delete "$SMPROGRAMS\ZABOR.lnk"
+  SetShellVarContext all
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ZABOR"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "zabor-hybrid"
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.hybrid"
+  DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.zabor.desktop"
   SetErrorLevel 0
 SectionEnd

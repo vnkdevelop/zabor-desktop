@@ -132,13 +132,19 @@ pub fn hybrid_install_root() -> Result<PathBuf, &'static str> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows::core::w;
     use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegGetValueW, RRF_RT_REG_SZ};
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RegGetValueW, RRF_RT_REG_SZ};
+    let default_root = || {
+        let base = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        base.join("ZABOR")
+    };
     let mut buffer = [0_u16; 4096];
     let mut bytes = std::mem::size_of_val(&buffer) as u32;
     let status = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\com.zabor.hybrid"),
+            HKEY_LOCAL_MACHINE,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\com.zabor.desktop"),
             w!("InstallLocation"),
             RRF_RT_REG_SZ,
             None,
@@ -147,15 +153,13 @@ pub fn hybrid_install_root() -> Result<PathBuf, &'static str> {
         )
     };
     if status == ERROR_FILE_NOT_FOUND {
-        return Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(FAILURE)?)
-            .join("Programs/ZABOR"));
+        return Ok(default_root());
     }
     status.ok().map_err(|_| FAILURE)?;
     let end = buffer.iter().position(|ch| *ch == 0).unwrap_or(buffer.len());
     let text = String::from_utf16(&buffer[..end]).map_err(|_| FAILURE)?;
     if text.is_empty() {
-        return Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(FAILURE)?)
-            .join("Programs/ZABOR"));
+        return Ok(default_root());
     }
     let path = PathBuf::from(&text);
     if !crate::install_snapshot::absolute(&path)
@@ -170,13 +174,55 @@ pub fn hybrid_install_root() -> Result<PathBuf, &'static str> {
     if !single_link_file(&owner) { return Err(FAILURE); }
     let mut marker = String::new();
     owner.take(64).read_to_string(&mut marker).map_err(|_| FAILURE)?;
-    if marker != "com.zabor.hybrid" { return Err(FAILURE); }
+    if marker != "com.zabor.desktop" { return Err(FAILURE); }
     Ok(path)
+}
+
+pub fn run_elevated_installer(installer: &Path, parameters: &str) -> Result<u32, &'static str> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    if !crate::install_snapshot::absolute(installer)
+        || parameters.contains('\0')
+        || installer.as_os_str().encode_wide().any(|ch| ch == 0)
+    {
+        return Err(FAILURE);
+    }
+    let file_w: Vec<u16> = installer.as_os_str().encode_wide().chain(Some(0)).collect();
+    let params_w: Vec<u16> = parameters.encode_utf16().chain(Some(0)).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file_w.as_ptr()),
+        lpParameters: PCWSTR(params_w.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|_| FAILURE)?;
+    if info.hProcess.is_invalid() {
+        return Err(FAILURE);
+    }
+    let wait_status = unsafe { WaitForSingleObject(info.hProcess, INFINITE) };
+    let mut exit_code = 1_u32;
+    let code_result = if wait_status == WAIT_OBJECT_0 {
+        unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) }.map_err(|_| FAILURE)
+    } else {
+        Err(FAILURE)
+    };
+    unsafe {
+        let _ = CloseHandle(info.hProcess);
+    }
+    code_result?;
+    Ok(exit_code)
 }
 
 impl Transfer {
     pub fn spawn_hybrid(helper: &Path, original: &ProcessExit, files: &[&File]) -> Result<Self, &'static str> {
-        let installed = hybrid_install_root()?.join("zabor-hybrid.exe");
+        let installed = hybrid_install_root()?.join("ZABOR.exe");
         if std::env::current_exe().map_err(|_| FAILURE)? != installed || original.identity().image != installed
             || original.identity().process_id != std::process::id() || files.len() != 2 { return Err(FAILURE); }
         Self::spawn_recorded(helper, &["--hybrid-update-handoff".into()], original, files, Vec::new(), None, |_| Ok(()))

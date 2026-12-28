@@ -452,6 +452,10 @@ fn build_session(bytes: &[u8]) -> Result<Session, DenoiserError> {
         .map_err(|e| DenoiserError::Init(format!("ort intra threads: {e}")))?
         .with_inter_threads(1)
         .map_err(|e| DenoiserError::Init(format!("ort inter threads: {e}")))?
+        .with_parallel_execution(false)
+        .map_err(|e| DenoiserError::Init(format!("ort parallel exec: {e}")))?
+        .with_memory_pattern(true)
+        .map_err(|e| DenoiserError::Init(format!("ort mem pattern: {e}")))?
         .with_log_level(LogLevel::Error)
         .map_err(|e| DenoiserError::Init(format!("ort log level: {e}")))?
         .with_optimization_level(GraphOptimizationLevel::All)
@@ -495,6 +499,8 @@ fn zero_state_pair(pair: &mut [Vec<Tensor<f32>>; 2]) -> Result<(), DenoiserError
     Ok(())
 }
 
+const COMFORT_DRY_MIX: f32 = 0.01;
+
 fn map_df_strength(strength: f32) -> (Option<f32>, f32, bool) {
     let slider_db = if !strength.is_finite() {
         15.0
@@ -507,11 +513,10 @@ fn map_df_strength(strength: f32) -> (Option<f32>, f32, bool) {
     let atten_lim = if slider_db >= 29.5 {
         None
     } else {
-        let effective_db = 8.0 + 30.0 * norm;
-        Some(10.0_f32.powf(-effective_db / 20.0))
+        Some(10.0_f32.powf(-slider_db / 20.0))
     };
-    let beta = 0.015 + 0.040 * norm.powi(2);
-    let hard_zero_mask = false;
+    let beta = 0.015 + 0.035 * norm;
+    let hard_zero_mask = slider_db >= 29.5;
     (atten_lim, beta, hard_zero_mask)
 }
 
@@ -821,17 +826,6 @@ impl VoiceDenoiser for DeepFilterOrtDenoiser {
             output.fill(0.0);
             return Err(DenoiserError::Process);
         }
-        let energy: f32 = input.iter().map(|x| x * x).sum();
-        let rms = energy / input.len() as f32;
-        if rms < 1e-7 {
-            self.skip_counter += 1;
-        } else {
-            self.skip_counter = 0;
-        }
-        if self.skip_counter > 5 {
-            output.fill(0.0);
-            return Ok(());
-        }
         let mut recycled_y = self
             .rolling_spec_buf_y
             .pop_front()
@@ -958,12 +952,19 @@ impl VoiceDenoiser for DeepFilterOrtDenoiser {
         if apply_gains && self.post_filter {
             df::post_filter(spec_noisy, &mut self.spec_buf, self.post_filter_beta);
         }
-        if let Some(lim) = self.atten_lim {
-            if !(apply_gain_zeros && self.hard_zero_mask) {
-                let keep = 1.0 - lim;
-                for (e, n) in self.spec_buf.iter_mut().zip(spec_noisy.iter()) {
-                    *e = *e * keep + *n * lim;
-                }
+        let eff_lim = if apply_gain_zeros && self.hard_zero_mask {
+            COMFORT_DRY_MIX
+        } else {
+            self.atten_lim
+                .unwrap_or(COMFORT_DRY_MIX)
+                .max(COMFORT_DRY_MIX)
+        };
+        let lim_sq = eff_lim * eff_lim;
+        for (e, n) in self.spec_buf.iter_mut().zip(spec_noisy.iter()) {
+            let e_sq = e.re * e.re + e.im * e.im;
+            let n_sq = n.re * n.re + n.im * n.im;
+            if n_sq > 1e-16 && e_sq < n_sq * lim_sq {
+                *e = *n * eff_lim;
             }
         }
         self.df_state.synthesis(&mut self.spec_buf, output);

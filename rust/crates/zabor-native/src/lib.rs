@@ -41,6 +41,7 @@ pub mod chat_transport;
 pub mod conn_fsm;
 pub mod critical_intents;
 pub mod dispatch;
+pub mod electron_migration;
 #[cfg(feature = "native-media")]
 pub mod file_grants;
 #[cfg(feature = "native-media")]
@@ -68,7 +69,6 @@ pub mod native_audio;
 pub mod picker;
 pub mod ping_probe;
 pub mod presence;
-pub mod private_update;
 #[cfg(all(windows, feature = "hybrid-standard"))]
 pub mod hybrid_update;
 pub mod profile;

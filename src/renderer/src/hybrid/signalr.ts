@@ -21,7 +21,7 @@ import achievementSound from '../assets/sounds/achievement.mp3';
 export type * from '../services/signalr';
 
 let account: AccountClient | null = null;
-let accountKind: 'fixture' | 'private-native' | null = null;
+let accountKind: 'fixture' | 'hybrid-native' | null = null;
 let voiceUiRevision = 0;
 let achievements: AchievementsClient | null = null;
 let persistentFixture = false;
@@ -238,7 +238,7 @@ export async function presentNativeAchievements(read: () => Promise<Achievements
 export function isAccountFixture(): boolean { return account !== null && accountKind === 'fixture'; }
 export function isNativeAccount(): boolean { return account !== null; }
 export function isPersistentAccountFixture(): boolean { return isAccountFixture() && persistentFixture; }
-export function hasNativeStartup(): boolean { return account !== null && (persistentFixture || accountKind === 'private-native'); }
+export function hasNativeStartup(): boolean { return account !== null && (persistentFixture || accountKind === 'hybrid-native'); }
 function reportDiag(kind: string, code: string, detail: string): void {
   try {
     const invokeFn = (globalThis as { __TAURI__?: { core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } } }).__TAURI__?.core?.invoke;
@@ -259,7 +259,7 @@ export function startNativeStartup(presentation: StartupPresentation): () => voi
       presentation.failed(key, message);
     },
     restored: (settings, joke) => presentation.restored(presentAudioSettings(settings), joke)
-  }, () => account === installed && startupRevision === revision, accountKind === 'private-native');
+  }, () => account === installed && startupRevision === revision, accountKind === 'hybrid-native');
 }
 export function accountAudioContext(): { generation: number; owner: string } | null {
   return account?.audioContext() ?? null;
@@ -344,10 +344,10 @@ export function installAccountFixture({ persistent = false }: { persistent?: boo
 }
 
 export function installNativeAccount(): () => void {
-  return installAccount(true, 'private-native');
+  return installAccount(true, 'hybrid-native');
 }
 
-function installAccount(persistent: boolean, kind: 'fixture' | 'private-native'): () => void {
+function installAccount(persistent: boolean, kind: 'fixture' | 'hybrid-native'): () => void {
   if (account) throw new Error('account-fixture-already-installed');
   enableAudioPreferences(true);
   const installed = new AccountClient(invoke, data => {

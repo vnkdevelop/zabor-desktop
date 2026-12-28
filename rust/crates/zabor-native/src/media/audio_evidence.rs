@@ -247,7 +247,7 @@ mod tests {
         assert!((90..=105).contains(&packet_counts[1]), "{packet_counts:?}");
         assert!((45..=55).contains(&packet_counts[2]), "{packet_counts:?}");
         assert!(
-            audio_kbps.iter().all(|rate| (55..=72).contains(rate)),
+            audio_kbps.iter().all(|rate| (80..=112).contains(rate)),
             "{audio_kbps:?}"
         );
         sender.close();

@@ -9,10 +9,7 @@ use tokio::task::JoinHandle;
 use zabor_native::audio_preferences::AudioPreferences;
 use zabor_native::profile::Profile;
 
-#[cfg(not(feature = "hybrid-standard"))]
-pub const AUTOSTART_VALUE_NAME: &str = "zabor-hybrid-private";
-#[cfg(feature = "hybrid-standard")]
-pub const AUTOSTART_VALUE_NAME: &str = "zabor-hybrid";
+pub const AUTOSTART_VALUE_NAME: &str = "ZABOR";
 pub const BEFORE_QUIT_EVENT: &str = "hybrid-desktop-before-quit";
 pub const VISIBILITY_EVENT: &str = "hybrid-desktop-visibility";
 const MAX_REQUEST_BYTES: usize = 1024;
@@ -40,8 +37,8 @@ impl std::fmt::Display for Error {
             Self::Closed => "desktop-owner-closed",
             Self::Busy => "desktop-operation-busy",
             Self::Storage => "desktop-original-settings-unavailable",
-            Self::Registry => "desktop-private-autostart-failed",
-            Self::Rollback => "desktop-private-autostart-rollback-failed",
+            Self::Registry => "desktop-autostart-failed",
+            Self::Rollback => "desktop-autostart-rollback-failed",
             Self::Window => "desktop-window-operation-failed",
             Self::Runtime => "desktop-original-task-incomplete",
         })
@@ -262,7 +259,7 @@ impl Bridge {
             || profile
                 .parent()
                 .and_then(Path::file_name)
-                .is_none_or(|name| name != if cfg!(feature = "hybrid-standard") { "zabor-desktop-hybrid" } else { "zabor-desktop-hybrid-private" })
+                .is_none_or(|name| name != "zabor-desktop-hybrid")
             || !owner.current()
             || owner.preferences().settings().is_none()
         {

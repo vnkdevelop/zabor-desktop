@@ -205,7 +205,7 @@ test('failed original adapter retirement still closes the uninstalled replacemen
   await assert.rejects(installStreamRuntime(h.dependencies), /runtime-unavailable/);
 });
 
-test('runtime installation belongs to private-native startup or explicitly isolated fixture and consumes native account notifications rather than frame-driven authority', () => {
+test('runtime installation belongs to hybrid-native startup or explicitly isolated fixture and consumes native account notifications rather than frame-driven authority', () => {
   const main = readFileSync(new URL('../src/renderer/src/hybrid/main.tsx', import.meta.url), 'utf8');
   const split = main.indexOf('const info = contract as ProbeInfo');
   assert.match(main.slice(0, split), /return installStreamRuntime\(/);
@@ -213,7 +213,7 @@ test('runtime installation belongs to private-native startup or explicitly isola
   assert.match(main.slice(0, split), /listenAccount: subscribeNativeStreams/);
   assert.doesNotMatch(main.slice(split), /installStreamRuntime\(/);
   assert.match(main.slice(split), /if \(info\.streamFixture && \(!info\.accountFixture \|\| !info\.audioFixture \|\| info\.persistentFixture \|\| screen !== 'login'\)\)/);
-  assert.match(main.slice(split), /if \(info\.streamFixture\) \{\s+try \{\s+setPrivateNativePresentation\(true\);\s+disposeStreams = await installNativeStreamConnection\(\)/);
+  assert.match(main.slice(split), /if \(info\.streamFixture\) \{\s+try \{\s+setHybridNativePresentation\(true\);\s+disposeStreams = await installNativeStreamConnection\(\)/);
   const code = readFileSync(new URL('../src/renderer/src/hybrid/stream-runtime.ts', import.meta.url), 'utf8');
   assert.doesNotMatch(code, /setInterval|setTimeout|MediaEngine|new MediaStream|RTCPeerConnection|AudioContext|captureStream|getUserMedia/);
   const bridge = readFileSync(new URL('../src-tauri/src/account_bridge.rs', import.meta.url), 'utf8');

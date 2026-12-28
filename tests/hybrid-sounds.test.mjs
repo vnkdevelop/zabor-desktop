@@ -4,7 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
-import { verifyPrivateFrontend } from '../scripts/hybrid/private-package.mjs';
+import { verifyProductionFrontend } from '../scripts/hybrid/hybrid-package.mjs';
 
 const read = file => fs.readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
 
@@ -212,7 +212,7 @@ test('hybrid configuration allows WebView2 media playback, autoplay, and inline 
   assert.match(vite, /assetsInlineLimit:\s*1024\s*\*\s*1024/);
   const distDir = path.resolve(new URL('../dist/hybrid-standard', import.meta.url).pathname.replace(/^\/(\w:)/, '$1'));
   if (fs.existsSync(distDir)) {
-    const files = verifyPrivateFrontend(distDir);
+    const files = verifyProductionFrontend(distDir);
     const js = files.filter(file => file.path.endsWith('.js')).map(file => fs.readFileSync(path.join(distDir, file.path), 'utf8')).join('\n');
     assert.match(js, /data:audio\/mpeg;base64,/);
   }

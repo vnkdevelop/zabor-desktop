@@ -12,11 +12,6 @@ name = "zabor-hybrid-prototype"
 path = "src/main.rs"
 
 [[bin]]
-name = "zabor-hybrid-private"
-path = "src/main.rs"
-required-features = ["account-bridge", "neural-dsp"]
-
-[[bin]]
 name = "zabor-hybrid"
 path = "src/main.rs"
 required-features = ["hybrid-standard"]

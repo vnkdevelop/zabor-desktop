@@ -28,19 +28,9 @@ pub mod media_receiver_probe;
 #[cfg(feature = "account-bridge")]
 pub mod persistent_profile;
 #[cfg(feature = "account-bridge")]
-pub mod private_startup;
-#[cfg(all(feature = "account-bridge", windows))]
-mod private_admission;
-#[cfg(all(feature = "account-bridge", windows))]
-mod private_activation;
-#[cfg(all(feature = "account-bridge", windows))]
-mod private_migration;
-#[cfg(all(feature = "account-bridge", windows))]
-mod private_updater;
+pub mod hybrid_startup;
 #[cfg(all(feature = "hybrid-standard", windows))]
 mod standard_updater;
-#[cfg(all(feature = "account-bridge", windows))]
-mod private_helper;
 #[cfg(feature = "receiver-probe")]
 mod receiver_session;
 mod video_mode;
@@ -74,27 +64,18 @@ mod rc_registry;
 #[cfg(feature = "account-bridge")]
 mod rc_window;
 
-#[cfg(all(feature = "account-bridge", windows))]
-type PrivateAdmission = std::sync::Arc<private_admission::Admission>;
-#[cfg(all(feature = "account-bridge", not(windows)))]
-type PrivateAdmission = ();
-
 #[derive(Clone, Default)]
 struct AccountMode {
     audio: bool,
     persistent: bool,
     #[cfg(feature = "account-bridge")]
-    private_native: bool,
-    #[cfg(all(feature = "account-bridge", windows))]
-    admission: Option<PrivateAdmission>,
+    hybrid_native: bool,
     #[cfg(feature = "account-bridge")]
     bridge: Option<std::sync::Arc<account_bridge::Bridge>>,
 }
 
 #[derive(Clone, Default)]
 struct UpdaterMode {
-    #[cfg(all(feature = "account-bridge", windows))]
-    runtime: Option<std::sync::Arc<private_updater::Runtime>>,
     #[cfg(all(feature = "hybrid-standard", windows))]
     standard: Option<std::sync::Arc<standard_updater::Runtime>>,
 }
@@ -102,17 +83,9 @@ struct UpdaterMode {
 impl UpdaterMode {
     fn from_account(account: &AccountMode) -> Result<Self, String> {
         #[cfg(all(feature = "hybrid-standard", windows))]
-        if account.private_native {
+        if account.hybrid_native {
             let version = account.bridge.as_ref().ok_or("hybrid-update-account-required")?.admission_version().to_owned();
-            return standard_updater::Runtime::installed(version).map(|standard| Self { standard: Some(standard), ..Default::default() }).map_err(String::from);
-        }
-        #[cfg(all(feature = "account-bridge", windows))]
-        if account.private_native && !cfg!(feature = "hybrid-standard") {
-            let bridge = account.bridge.as_ref().ok_or("private-update-original-profile-required")?;
-            let profile = bridge.private_update_profile().ok_or("private-update-original-profile-required")?;
-            let admission = account.admission.as_ref().ok_or("private-update-original-profile-required")?;
-            let version = bridge.admission_version().to_owned();
-            return private_updater::Runtime::installed(profile, version, admission.clone()).map(|runtime| Self { runtime: Some(runtime), ..Default::default() }).map_err(|error| error.to_string());
+            return standard_updater::Runtime::installed(version).map(|standard| Self { standard: Some(standard) }).map_err(String::from);
         }
         let _ = account;
         Ok(Self::default())
@@ -121,8 +94,6 @@ impl UpdaterMode {
     async fn shutdown(&self) -> Result<(), String> {
         #[cfg(all(feature = "hybrid-standard", windows))]
         if let Some(runtime) = &self.standard { runtime.close().await.map_err(String::from)?; }
-        #[cfg(all(feature = "account-bridge", windows))]
-        if let Some(runtime) = &self.runtime { runtime.close().await.map_err(|error| error.to_string())?; }
         Ok(())
     }
 }
@@ -166,32 +137,6 @@ async fn standard_update_action(window: WebviewWindow, mode: State<'_, UpdaterMo
     Err("hybrid-update-installed-owner-required".into())
 }
 
-#[tauri::command]
-async fn private_update_action(window: WebviewWindow, mode: State<'_, UpdaterMode>, request: serde_json::Value) -> Result<serde_json::Value, String> {
-    authorize(&window)?;
-    #[cfg(all(feature = "account-bridge", windows))]
-    if let Some(runtime) = &mode.runtime {
-        #[derive(Deserialize)]
-        #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-        enum Request { Snapshot {}, Check {}, Download { version: String }, Cancel {}, Install {} }
-        account_bridge::size(&request, 1024).map_err(|_| "private-update-request-invalid")?;
-        let request: Request = serde_json::from_value(request).map_err(|_| "private-update-request-invalid")?;
-        return match request {
-            Request::Snapshot {} => serde_json::to_value(runtime.snapshot()).map_err(|_| "private-update-state-unavailable".into()),
-            Request::Check {} => runtime.check().await.map_err(|error| error.to_string()),
-            Request::Download { version } => runtime.download(&version).await.map_err(|error| error.to_string()),
-            Request::Cancel {} => runtime.cancel().await.map(|_| serde_json::json!(true)).map_err(|error| error.to_string()),
-            Request::Install {} => {
-                let committed = runtime.prepare_install().map_err(|error| error.to_string())?;
-                window.app_handle().state::<DesktopMode>().request_close(true);
-                Ok(committed)
-            }
-        };
-    }
-    let _ = (mode, request);
-    Err("private-update-original-installed-owner-required".into())
-}
-
 impl AccountMode {
     fn admit(enabled: bool, audio: bool) -> Result<Self, String> {
         if audio && !enabled {
@@ -213,9 +158,7 @@ impl AccountMode {
             Ok(Self {
                 audio,
                 persistent: false,
-                private_native: false,
-                #[cfg(windows)]
-                admission: None,
+                hybrid_native: false,
                 bridge: Some(std::sync::Arc::new(bridge)),
             })
         }
@@ -236,16 +179,13 @@ impl AccountMode {
 
     #[cfg(feature = "account-bridge")]
     fn production(
-        configuration: &private_startup::Configuration,
+        configuration: &hybrid_startup::Configuration,
         owner: std::sync::Arc<persistent_profile::Ownership>,
-        admission: Option<PrivateAdmission>,
     ) -> Result<Self, account_bridge::Error> {
         Ok(Self {
             audio: true,
             persistent: true,
-            private_native: true,
-            #[cfg(windows)]
-            admission,
+            hybrid_native: true,
             bridge: Some(std::sync::Arc::new(account_bridge::Bridge::production(
                 configuration,
                 owner,
@@ -255,7 +195,7 @@ impl AccountMode {
 
     fn initialize_startup(&self) -> Result<(), String> {
         #[cfg(feature = "account-bridge")]
-        if self.private_native {
+        if self.hybrid_native {
             let bridge = self
                 .bridge
                 .as_ref()
@@ -358,7 +298,7 @@ struct DesktopMode {
 impl DesktopMode {
     fn initialize(&self, account: &AccountMode, window: &WebviewWindow) -> Result<(), String> {
         #[cfg(all(feature = "account-bridge", windows))]
-        if account.private_native {
+        if account.hybrid_native {
             let bridge = account.bridge.as_ref().ok_or("desktop-original-owner-required")?;
             let runtime = desktop_runtime::Runtime::tauri(bridge.clone(), window.clone()).map_err(|error| error.to_string())?;
             self.runtime.set(runtime).map_err(|_| "desktop-already-initialized")?;
@@ -398,7 +338,7 @@ async fn desktop_action(window: WebviewWindow, mode: State<'_, DesktopMode>, gen
     #[cfg(all(feature = "account-bridge", windows))]
     if let Some(runtime) = mode.runtime.get() {
         if request.get("kind").and_then(serde_json::Value::as_str) == Some("open-external")
-            && !window.app_handle().state::<AccountMode>().private_native { return Err("desktop-mode-disabled".into()); }
+            && !window.app_handle().state::<AccountMode>().hybrid_native { return Err("desktop-mode-disabled".into()); }
         return serde_json::to_value(runtime.action(generation, request).await.map_err(|error| error.to_string())?).map_err(|_| "desktop-receipt-unavailable".into());
     }
     let _ = (mode, generation, request);
@@ -878,13 +818,13 @@ struct ProbeInfo {
 #[cfg(feature = "account-bridge")]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PrivateInfo {
+struct HybridInfo {
     protocol: u32,
     mode: &'static str,
     version: String,
     maximized: bool,
     minimized: bool,
-    runtime_info: private_startup::RuntimeInfo,
+    runtime_info: hybrid_startup::RuntimeInfo,
     #[cfg(windows)]
     desktop: desktop_runtime::Metadata,
 }
@@ -894,7 +834,7 @@ struct PrivateInfo {
 enum ShellInfo {
     Prototype(ProbeInfo),
     #[cfg(feature = "account-bridge")]
-    Private(PrivateInfo),
+    Hybrid(HybridInfo),
 }
 
 fn resolve_logs_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
@@ -1014,18 +954,18 @@ fn probe_info(
 ) -> Result<ShellInfo, String> {
     authorize(&window)?;
     #[cfg(feature = "account-bridge")]
-    if account.private_native {
-        return Ok(ShellInfo::Private(PrivateInfo {
+    if account.hybrid_native {
+        return Ok(ShellInfo::Hybrid(HybridInfo {
             protocol: 1,
-            mode: private_startup::RUNTIME_KIND,
-            version: account.bridge.as_ref().ok_or("private-admission-original-owner-required")?.admission_version().to_owned(),
+            mode: hybrid_startup::RUNTIME_KIND,
+            version: account.bridge.as_ref().ok_or("hybrid-original-owner-required")?.admission_version().to_owned(),
             maximized: window
                 .is_maximized()
                 .map_err(|_| "window-state-unavailable")?,
             minimized: window
                 .is_minimized()
                 .map_err(|_| "window-state-unavailable")?,
-            runtime_info: private_startup::RuntimeInfo::production(),
+            runtime_info: hybrid_startup::RuntimeInfo::production(),
             #[cfg(windows)]
             desktop: desktop.runtime.get().ok_or("desktop-original-owner-required")?.metadata().map_err(|error| error.to_string())?,
         }));
@@ -1248,83 +1188,38 @@ async fn probe_stop(
 
 #[cfg(feature = "account-bridge")]
 #[cfg(feature = "hybrid-standard")]
-fn run_hybrid(route: private_startup::Route) -> Result<(), Box<dyn std::error::Error>> {
+fn run_hybrid(route: hybrid_startup::Route) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     let _installation_lease = zabor_desktop_platform::install_lease::InstallLease::hybrid_client()?;
-    let configuration = private_startup::Configuration::production()?;
+    let configuration = hybrid_startup::Configuration::production()?;
     let owner = std::sync::Arc::new(configuration.open_owner()?);
-    run_private_owner(&configuration, owner, None, route == private_startup::Route::Minimized)
-}
-
-#[cfg(feature = "account-bridge")]
-fn run_private(route: private_startup::Route) -> Result<(), Box<dyn std::error::Error>> {
-    if route == private_startup::Route::Help {
-        #[cfg(not(feature = "hybrid-standard"))]
-        println!(
-            "zabor hybrid private: [--minimized] | --help\nRequires the authenticated private installation and current-user protected client admission."
+    if let Some(roaming) = std::env::var_os("APPDATA") {
+        zabor_native::electron_migration::migrate_from_electron_if_needed(
+            std::path::Path::new(&roaming),
+            &owner.profile(),
         );
-        #[cfg(feature = "hybrid-standard")]
-        println!("zabor hybrid: [--minimized] | --help\nUses the standard server API and a separate hybrid profile; no private activation is required.");
-        return Ok(());
     }
-    #[cfg(feature = "hybrid-standard")]
-    return run_hybrid(route);
-    #[cfg(not(feature = "hybrid-standard"))]
-    {
-    let configuration = private_startup::Configuration::production()?;
-    #[cfg(windows)]
-    let admission = std::sync::Arc::new(private_admission::Admission::current(&configuration.version()?)?);
-    #[cfg(windows)]
-    if admission.version() != configuration.version()? { return Err("private-install-version-mismatch".into()); }
-    #[cfg(windows)]
-    private_activation::ensure(admission.as_ref(), route == private_startup::Route::App)?;
-    #[cfg(windows)]
-    route.require_runtime(Some(admission.as_ref()))?;
-    #[cfg(not(windows))]
-    route.require_runtime()?;
-    #[cfg(windows)]
-    let owner = std::sync::Arc::new(configuration.open_owner()?);
-    #[cfg(windows)]
-    return run_private_owner(&configuration, owner, Some(admission), route == private_startup::Route::Minimized);
-    #[cfg(not(windows))]
-    {
-        let owner = std::sync::Arc::new(configuration.open_owner()?);
-        run_private_owner(&configuration, owner, None, route == private_startup::Route::Minimized)
-    }
-    }
-}
-
-#[cfg(all(feature = "account-bridge", windows))]
-fn run_private_migration(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let configuration = private_startup::Configuration::production()?;
-    let admission = std::sync::Arc::new(private_admission::Admission::current(&configuration.version()?)?);
-    if admission.version() != configuration.version()? {
-        return Err("private-install-version-mismatch".into());
-    }
-    let Some(profile) = private_migration::run(arguments, &configuration, admission.as_ref())? else {
-        return Ok(());
-    };
-    let owner = std::sync::Arc::new(persistent_profile::Ownership::adopt(
-        profile,
-        configuration.webview_root(),
-    )?);
-    run_private_owner(&configuration, owner, Some(admission), false)
+    run_production_owner(&configuration, owner, route == hybrid_startup::Route::Minimized)
 }
 
 #[cfg(feature = "account-bridge")]
-fn run_private_owner(
-    configuration: &private_startup::Configuration,
+fn run_production(route: hybrid_startup::Route) -> Result<(), Box<dyn std::error::Error>> {
+    if route == hybrid_startup::Route::Help {
+        println!("zabor hybrid: [--minimized] | --help\nUses the standard server API and a separate hybrid profile.");
+        return Ok(());
+    }
+    run_hybrid(route)
+}
+
+#[cfg(feature = "account-bridge")]
+fn run_production_owner(
+    configuration: &hybrid_startup::Configuration,
     owner: std::sync::Arc<persistent_profile::Ownership>,
-    admission: Option<PrivateAdmission>,
     minimized: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let data = owner.webview_root().to_path_buf();
-    #[cfg(windows)]
-    let account = AccountMode::production(configuration, owner, admission)
-        .map_err(|_| "private-hybrid-native-owner-unavailable")?;
-    #[cfg(not(windows))]
-    let account = AccountMode::production(configuration, owner, None)
-        .map_err(|_| "private-hybrid-native-owner-unavailable")?;
+    let account = AccountMode::production(configuration, owner)
+        .map_err(|_| "hybrid-native-owner-unavailable")?;
     run_window(
         account,
         VideoMode::default(),
@@ -1339,23 +1234,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     #[cfg(feature = "hybrid-standard")]
     if !arguments.iter().any(|argument| argument == "--ui-prototype") {
-        return run_private(private_startup::Route::parse(&arguments)?);
-    }
-    #[cfg(all(feature = "account-bridge", windows))]
-    if private_activation::is_command(&arguments) {
-        return private_activation::run(&arguments);
-    }
-    #[cfg(all(feature = "account-bridge", windows))]
-    if arguments.first().is_some_and(|argument| argument == "--private-update-health") {
-        return private_helper::run_health(&arguments);
-    }
-    #[cfg(all(feature = "account-bridge", windows))]
-    if arguments.iter().any(|argument| argument == "--private-update-handoff") {
-        return private_helper::run(&arguments);
-    }
-    #[cfg(all(feature = "account-bridge", windows))]
-    if private_migration::is_command(&arguments) {
-        return run_private_migration(&arguments);
+        return run_production(hybrid_startup::Route::parse(&arguments)?);
     }
     if !arguments
         .iter()
@@ -1363,11 +1242,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         #[cfg(feature = "account-bridge")]
         {
-            let route = private_startup::Route::parse(&arguments)?;
-            return run_private(route);
+            let route = hybrid_startup::Route::parse(&arguments)?;
+            return run_production(route);
         }
         #[cfg(not(feature = "account-bridge"))]
-        return Err("private-hybrid-account-bridge-feature-required".into());
+        return Err("hybrid-account-bridge-feature-required".into());
     }
     if !cfg!(debug_assertions)
         || !arguments
@@ -1554,7 +1433,7 @@ fn run_webview_window(
     let window_lifecycle = lifecycle.clone();
     #[cfg(windows)]
     let temporary_profile_lifecycle = temporary_profile.then(|| lifecycle.clone());
-    #[cfg(all(feature = "account-bridge", windows))]
+    #[cfg(all(feature = "hybrid-standard", windows))]
     let updater_lifecycle = std::sync::Arc::downgrade(&lifecycle);
     let desktop_mode = DesktopMode::default();
     let updater_mode = UpdaterMode::from_account(&account_mode)?;
@@ -1655,7 +1534,6 @@ fn run_webview_window(
             desktop_state,
             desktop_action,
             desktop_window_close,
-            private_update_action,
             standard_update_action,
             export_diagnostic_buffer,
             record_frontend_diagnostic,
@@ -1706,7 +1584,7 @@ fn run_webview_window(
                 .map_err(std::io::Error::other)?;
             app.state::<DesktopMode>().initialize(app.state::<AccountMode>().inner(), &window).map_err(std::io::Error::other)?;
             #[cfg(all(feature = "hybrid-standard", windows))]
-            if app.state::<AccountMode>().private_native {
+            if app.state::<AccountMode>().hybrid_native {
                 let handle = app.handle().clone();
                 zabor_desktop_platform::install_lease::register_hybrid_setup_close(window.hwnd()?.0 as usize, move || {
                     handle.state::<DesktopMode>().request_close(true);
@@ -1728,25 +1606,6 @@ fn run_webview_window(
                         if lifecycle.upgrade().is_none_or(|lifecycle| lifecycle.closing.load(std::sync::atomic::Ordering::Acquire)) { break; }
                         let snapshot = state.borrow_and_update().clone();
                         if window.emit_to("main", "hybrid-standard-update-state", snapshot).is_err() { break; }
-                    }
-                });
-            }
-            #[cfg(all(feature = "account-bridge", windows))]
-            if let Some(runtime) = &app.state::<UpdaterMode>().runtime {
-                let mut state = runtime.subscribe();
-                let stop = runtime.stop_token();
-                let window = window.clone();
-                let lifecycle = updater_lifecycle.clone();
-                tauri::async_runtime::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = stop.cancelled() => break,
-                            changed = state.changed() => if changed.is_err() { break; },
-                        }
-                        if lifecycle.upgrade().is_none_or(|lifecycle| lifecycle.closing.load(std::sync::atomic::Ordering::Acquire)) { break; }
-                        let snapshot = state.borrow_and_update().clone();
-                        if window.emit_to("main", "hybrid-private-update-state", snapshot).is_err() { break; }
                     }
                 });
             }
@@ -1846,11 +1705,7 @@ fn run_webview_window(
 }
 
 fn init_diagnostics() {
-    let namespace = if cfg!(feature = "hybrid-standard") {
-        "zabor-desktop-hybrid"
-    } else {
-        "zabor-desktop-hybrid-private"
-    };
+    let namespace = "zabor-desktop-hybrid";
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let log_dir = std::path::PathBuf::from(local).join(namespace).join("logs");
         let crash_file = log_dir.join("last-crash.txt");
@@ -1889,11 +1744,7 @@ fn init_diagnostics() {
     zabor_native::flight_recorder::global().record(
         zabor_native::flight_recorder::DiagnosticEventKind::AppLifecycle,
         "process_start",
-        &format!(
-            "mode={} version={}",
-            if cfg!(feature = "hybrid-standard") { "hybrid-standard" } else { "private" },
-            env!("CARGO_PKG_VERSION")
-        ),
+        &format!("mode=hybrid-standard version={}", env!("CARGO_PKG_VERSION")),
     );
 }
 
@@ -1926,18 +1777,18 @@ mod tests {
     #[cfg(feature = "account-bridge")]
     #[test]
     fn production_info_is_distinct_without_fake_probe_fixture_or_health_receipts() {
-        let info = ShellInfo::Private(PrivateInfo {
+        let info = ShellInfo::Hybrid(HybridInfo {
             protocol: 1,
-            mode: private_startup::RUNTIME_KIND,
+            mode: hybrid_startup::RUNTIME_KIND,
             version: "0.1.0".into(),
             maximized: false,
             minimized: true,
-            runtime_info: private_startup::RuntimeInfo::production(),
+            runtime_info: hybrid_startup::RuntimeInfo::production(),
             #[cfg(windows)]
             desktop: desktop_runtime::Metadata { protocol: 1, generation: Some(1) },
         });
         let value = serde_json::to_value(info).unwrap();
-        assert_eq!(value["mode"], private_startup::RUNTIME_KIND);
+        assert_eq!(value["mode"], hybrid_startup::RUNTIME_KIND);
         assert_eq!(value["runtimeInfo"]["startup"], "native-session-resume");
         assert_eq!(value.as_object().unwrap().len(), if cfg!(windows) { 7 } else { 6 });
         for key in [

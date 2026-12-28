@@ -15,12 +15,11 @@ test('owned stream fixture is explicit debug loopback admission and cannot becom
   assert.doesNotMatch(branch, /ReceiverSession::new|MediaEngine::new|VideoProbe::/);
   const renderer = read('src/renderer/src/hybrid/main.tsx');
   assert.equal((renderer.match(/installStreamRuntime\(/g) ?? []).length, 1);
-  assert.match(renderer, /if \(info\.streamFixture\) \{\s+try \{\s+setPrivateNativePresentation\(true\);\s+disposeStreams = await installNativeStreamConnection\(\)/);
+  assert.match(renderer, /if \(info\.streamFixture\) \{\s+try \{\s+setHybridNativePresentation\(true\);\s+disposeStreams = await installNativeStreamConnection\(\)/);
   assert.match(renderer, /disposeRc = await installRemoteControl\(\)/);
   assert.match(renderer, /function installRemoteControl\(\) \{\s+return installNativeRcRuntime\(/);
   assert.match(renderer, /if \(disposeStreams\) await disposeStreams\(\)/);
   assert.match(renderer, /<Badge \/>/);
-  assert.match(read('src-tauri/src/private_startup.rs'), /Self::App \| Self::Minimized => Err\(Error::RuntimeAdaptersPending\)/);
 });
 
 test('owned fixture filters inventory before native preview and rejects screen camera and loopback-audio capture without widening renderer authority', () => {

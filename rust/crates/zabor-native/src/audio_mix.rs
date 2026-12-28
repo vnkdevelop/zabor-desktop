@@ -1,5 +1,6 @@
 use crate::audio_settings::AudioSettings;
-use crate::media::ultra_voice::OpusUllDecoder;
+use crate::media::direct_udp::route_kind_str;
+use crate::media::ultra_voice::{OpusUllDecoder, UllTxPeerHandle};
 use crate::media::PeerLifetime;
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde::Serialize;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 pub use zabor_core::AudioPipelineDiagnostics;
 use zabor_core::{TransportMode, VoiceProfile};
 use zabor_dsp::jitter::{JitterRing, PopAction, UltraVoiceHeader};
+use zabor_dsp::lpc::LpcExtrapolator;
 
 const VOICE_QUEUE_SAMPLES: usize = 9600;
 const ULTRA_VOICE_QUEUE_SAMPLES: usize = 960;
@@ -21,10 +23,7 @@ const LANE_CMD_CAPACITY: usize = 256;
 const ULL_RX_PACKET_CAPACITY: usize = 128;
 const ULL_RX_WATCHDOG: Duration = Duration::from_millis(150);
 
-struct UllTxSlot {
-    producer: Producer<f32>,
-    thread: std::thread::Thread,
-}
+type UllTxPeersSource = (Arc<Mutex<Vec<Arc<UllTxPeerHandle>>>>, Arc<AtomicU64>);
 
 pub(crate) fn soft_limit_peak(peak: f32, knee: f32, ceiling: f32) -> f32 {
     if peak <= knee {
@@ -62,6 +61,7 @@ pub struct AudioControls {
     pub input_route_epoch: AtomicU64,
     pub output_device_epoch: AtomicU64,
     pub output_route_epoch: AtomicU64,
+    pub voice_session_active: AtomicBool,
     pub ull_tx_active: AtomicBool,
     pub ull_tx_all_peers_ready: AtomicBool,
     pub diagnostics_ull_rx_active: AtomicBool,
@@ -70,6 +70,7 @@ pub struct AudioControls {
     pub diagnostics_aec_enabled: AtomicBool,
     pub diagnostics_capture_category: AtomicU8,
     pub diagnostics_capture_period_us: AtomicU32,
+    pub diagnostics_capture_min_period_us: AtomicU32,
     pub diagnostics_capture_quantum_samples: AtomicU32,
     pub diagnostics_capture_sample_rate: AtomicU32,
     pub diagnostics_capture_resampling: AtomicBool,
@@ -92,7 +93,11 @@ pub struct AudioControls {
     pub diagnostics_ull_tx_packets_dropped: AtomicU64,
     pub diagnostics_ull_rx_packets: AtomicU64,
     pub diagnostics_ull_rx_plc_frames: AtomicU64,
+    pub diagnostics_ull_rx_fec_recovered: AtomicU64,
     pub diagnostics_ull_rx_decode_us: AtomicU32,
+    pub diagnostics_ull_p2p_rtt_us: AtomicU32,
+    pub diagnostics_ull_p2p_jitter_us: AtomicU32,
+    pub diagnostics_ull_route_kind: AtomicU8,
     pub diagnostics_peer_loss_pct: AtomicU8,
     pub diagnostics_local_rx_loss_pct: AtomicU8,
     pub diagnostics_jitter_target_ms_x10: AtomicU32,
@@ -101,13 +106,16 @@ pub struct AudioControls {
     pub diagnostics_active_voice_lanes: AtomicU32,
     pub diagnostics_render_category: AtomicU8,
     pub diagnostics_period_us: AtomicU32,
+    pub diagnostics_render_min_period_us: AtomicU32,
     pub diagnostics_render_padding_us: AtomicU32,
+    pub diagnostics_render_late_write_us: AtomicU32,
     pub diagnostics_render_sample_rate: AtomicU32,
     pub diagnostics_render_resampling: AtomicBool,
     pub diagnostics_raw: AtomicBool,
     pub diagnostics_mmcss: AtomicBool,
     pub diagnostics_underruns: AtomicU64,
-    ull_tx_producer: Mutex<Option<UllTxSlot>>,
+    ull_tx_peers_source: Mutex<Option<UllTxPeersSource>>,
+    ull_tx_peers_slot_rev: AtomicU64,
 }
 
 impl AudioControls {
@@ -127,6 +135,7 @@ impl AudioControls {
             input_route_epoch: AtomicU64::new(0),
             output_device_epoch: AtomicU64::new(0),
             output_route_epoch: AtomicU64::new(0),
+            voice_session_active: AtomicBool::new(false),
             ull_tx_active: AtomicBool::new(false),
             ull_tx_all_peers_ready: AtomicBool::new(false),
             diagnostics_ull_rx_active: AtomicBool::new(false),
@@ -135,6 +144,7 @@ impl AudioControls {
             diagnostics_aec_enabled: AtomicBool::new(false),
             diagnostics_capture_category: AtomicU8::new(0),
             diagnostics_capture_period_us: AtomicU32::new(0),
+            diagnostics_capture_min_period_us: AtomicU32::new(0),
             diagnostics_capture_quantum_samples: AtomicU32::new(0),
             diagnostics_capture_sample_rate: AtomicU32::new(0),
             diagnostics_capture_resampling: AtomicBool::new(false),
@@ -157,7 +167,11 @@ impl AudioControls {
             diagnostics_ull_tx_packets_dropped: AtomicU64::new(0),
             diagnostics_ull_rx_packets: AtomicU64::new(0),
             diagnostics_ull_rx_plc_frames: AtomicU64::new(0),
+            diagnostics_ull_rx_fec_recovered: AtomicU64::new(0),
             diagnostics_ull_rx_decode_us: AtomicU32::new(0),
+            diagnostics_ull_p2p_rtt_us: AtomicU32::new(0),
+            diagnostics_ull_p2p_jitter_us: AtomicU32::new(0),
+            diagnostics_ull_route_kind: AtomicU8::new(0),
             diagnostics_peer_loss_pct: AtomicU8::new(0),
             diagnostics_local_rx_loss_pct: AtomicU8::new(0),
             diagnostics_jitter_target_ms_x10: AtomicU32::new(75),
@@ -166,53 +180,50 @@ impl AudioControls {
             diagnostics_active_voice_lanes: AtomicU32::new(0),
             diagnostics_render_category: AtomicU8::new(0),
             diagnostics_period_us: AtomicU32::new(0),
+            diagnostics_render_min_period_us: AtomicU32::new(0),
             diagnostics_render_padding_us: AtomicU32::new(0),
+            diagnostics_render_late_write_us: AtomicU32::new(0),
             diagnostics_render_sample_rate: AtomicU32::new(0),
             diagnostics_render_resampling: AtomicBool::new(false),
             diagnostics_raw: AtomicBool::new(false),
             diagnostics_mmcss: AtomicBool::new(false),
             diagnostics_underruns: AtomicU64::new(0),
-            ull_tx_producer: Mutex::new(None),
+            ull_tx_peers_source: Mutex::new(None),
+            ull_tx_peers_slot_rev: AtomicU64::new(1),
         }
     }
 
-    pub fn install_ull_tx_producer(
+    pub(crate) fn install_ull_tx_peers(&self, source: Option<UllTxPeersSource>) {
+        if let Ok(mut slot) = self.ull_tx_peers_source.lock() {
+            *slot = source;
+        }
+        self.ull_tx_peers_slot_rev.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn ull_tx_peers_slot_rev(&self) -> u64 {
+        self.ull_tx_peers_slot_rev.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn refresh_ull_tx_peers(
         &self,
-        producer: Option<(Producer<f32>, std::thread::Thread)>,
+        seen_slot_rev: &mut u64,
+        seen_peer_rev: &mut u64,
+        rev_atom_out: &mut Option<Arc<AtomicU64>>,
+        out: &mut Vec<Arc<UllTxPeerHandle>>,
     ) {
-        if let Ok(mut slot) = self.ull_tx_producer.lock() {
-            if let Some(prev) = slot.take() {
-                prev.thread.unpark();
-            }
-            *slot = producer.map(|(producer, thread)| UllTxSlot { producer, thread });
-        }
-    }
-
-    pub fn wake_ull_tx(&self) {
-        if let Ok(slot) = self.ull_tx_producer.try_lock() {
-            if let Some(slot) = slot.as_ref() {
-                slot.thread.unpark();
-            }
-        }
-    }
-
-    pub fn push_ull_tx_samples(&self, samples: &[f32]) {
-        if !self.ull_tx_active.load(Ordering::Acquire) {
-            return;
-        }
-        if let Ok(mut slot) = self.ull_tx_producer.try_lock() {
-            if let Some(slot) = slot.as_mut() {
-                let mut pushed = false;
-                for &src in samples {
-                    let v = if src.is_finite() { src } else { 0.0 };
-                    if slot.producer.push(v).is_err() {
-                        break;
-                    }
-                    pushed = true;
+        if let Ok(slot) = self.ull_tx_peers_source.try_lock() {
+            *seen_slot_rev = self.ull_tx_peers_slot_rev.load(Ordering::Acquire);
+            out.clear();
+            if let Some((peers_arc, rev_atom)) = slot.as_ref() {
+                *rev_atom_out = Some(rev_atom.clone());
+                *seen_peer_rev = rev_atom.load(Ordering::Acquire);
+                if let Ok(mut list) = peers_arc.try_lock() {
+                    list.retain(|h| h.lifetime.is_alive());
+                    out.extend(list.iter().cloned());
                 }
-                if pushed {
-                    slot.thread.unpark();
-                }
+            } else {
+                *rev_atom_out = None;
+                *seen_peer_rev = 0;
             }
         }
     }
@@ -223,6 +234,8 @@ impl AudioControls {
             TransportMode::DataChannel5ms => 1,
             TransportMode::DataChannel10ms => 2,
             TransportMode::Rtp10ms => 3,
+            TransportMode::DataChannelAdpcm2ms => 4,
+            TransportMode::UdpAdpcm2ms => 5,
         };
         self.diagnostics_transport.store(code, Ordering::Release);
     }
@@ -232,6 +245,8 @@ impl AudioControls {
             0 => TransportMode::DataChannel2_5ms,
             1 => TransportMode::DataChannel5ms,
             2 => TransportMode::DataChannel10ms,
+            4 => TransportMode::DataChannelAdpcm2ms,
+            5 => TransportMode::UdpAdpcm2ms,
             _ => TransportMode::Rtp10ms,
         };
         let denoiser_name = match self.diagnostics_denoiser_kind.load(Ordering::Acquire) {
@@ -247,6 +262,9 @@ impl AudioControls {
         let category_str = |code: u8| match code {
             1 => "gamechat",
             2 => "comms",
+            3 => "gameeffects",
+            4 => "speech",
+            5 => "other",
             _ => "media",
         };
         AudioPipelineDiagnostics {
@@ -262,6 +280,10 @@ impl AudioControls {
                 self.diagnostics_capture_category.load(Ordering::Acquire),
             ),
             capture_period_ms: self.diagnostics_capture_period_us.load(Ordering::Acquire) as f32
+                / 1000.0,
+            capture_min_period_ms: self
+                .diagnostics_capture_min_period_us
+                .load(Ordering::Acquire) as f32
                 / 1000.0,
             capture_quantum_ms: self
                 .diagnostics_capture_quantum_samples
@@ -307,7 +329,16 @@ impl AudioControls {
                 .load(Ordering::Acquire),
             ull_rx_packets: self.diagnostics_ull_rx_packets.load(Ordering::Acquire),
             ull_rx_plc_frames: self.diagnostics_ull_rx_plc_frames.load(Ordering::Acquire),
+            ull_rx_fec_recovered: self.diagnostics_ull_rx_fec_recovered.load(Ordering::Acquire),
             ull_rx_decode_us: self.diagnostics_ull_rx_decode_us.load(Ordering::Acquire),
+            ull_p2p_rtt_ms: self.diagnostics_ull_p2p_rtt_us.load(Ordering::Acquire) as f32 / 1000.0,
+            ull_p2p_jitter_ms: self
+                .diagnostics_ull_p2p_jitter_us
+                .load(Ordering::Acquire) as f32
+                / 1000.0,
+            ull_route_kind: route_kind_str(
+                self.diagnostics_ull_route_kind.load(Ordering::Acquire),
+            ),
             peer_loss_pct: self.diagnostics_peer_loss_pct.load(Ordering::Acquire),
             local_rx_loss_pct: self.diagnostics_local_rx_loss_pct.load(Ordering::Acquire),
             jitter_target_ms: self
@@ -329,8 +360,16 @@ impl AudioControls {
                 self.diagnostics_render_category.load(Ordering::Acquire),
             ),
             wasapi_period_ms: self.diagnostics_period_us.load(Ordering::Acquire) as f32 / 1000.0,
+            render_min_period_ms: self
+                .diagnostics_render_min_period_us
+                .load(Ordering::Acquire) as f32
+                / 1000.0,
             render_padding_ms: self
                 .diagnostics_render_padding_us
+                .load(Ordering::Acquire) as f32
+                / 1000.0,
+            render_late_write_ms: self
+                .diagnostics_render_late_write_us
                 .load(Ordering::Acquire) as f32
                 / 1000.0,
             render_delay_ms: self.render_delay_ms.load(Ordering::Acquire),
@@ -418,7 +457,6 @@ impl AudioControls {
                     .store(settings.ultra_low_latency, Ordering::Release);
                 if mode_changed {
                     self.capture_epoch.fetch_add(1, Ordering::AcqRel);
-                    self.wake_ull_tx();
                 }
                 *current = settings;
                 self.settings_revision.fetch_add(1, Ordering::Release);
@@ -728,6 +766,25 @@ impl UllRxHandle {
         }
     }
 
+    pub fn push_dtx(&self, header: UltraVoiceHeader) {
+        if !self.is_active() {
+            return;
+        }
+        self.peer_rx_loss_pct
+            .store(header.rx_loss_pct, Ordering::Release);
+        self.controls
+            .diagnostics_peer_loss_pct
+            .store(header.rx_loss_pct, Ordering::Release);
+        if let Ok(mut prod) = self.producer.try_lock() {
+            let _ = prod.push(UllRxPacket {
+                header,
+                payload: [0u8; 512],
+                payload_len: 0,
+                arrival_us: 0,
+            });
+        }
+    }
+
     pub fn stop(&self) {
         self.active.store(false, Ordering::Release);
     }
@@ -744,6 +801,11 @@ struct RenderUllLane {
     consumer: Consumer<UllRxPacket>,
     jitter: JitterRing,
     decoder: OpusUllDecoder,
+    last_codec: zabor_dsp::jitter::UllCodec,
+    lpc: LpcExtrapolator,
+    was_plc: bool,
+    dtx_paused: bool,
+    fade_in_pos: usize,
     seen_playback_epoch: u64,
     last_rx_at: Option<Instant>,
 }
@@ -882,6 +944,11 @@ impl AudioMixer {
             consumer,
             jitter: JitterRing::new(),
             decoder,
+            last_codec: zabor_dsp::jitter::UllCodec::Opus,
+            lpc: LpcExtrapolator::new(),
+            was_plc: false,
+            dtx_paused: false,
+            fade_in_pos: 0,
             seen_playback_epoch: self.controls.playback_epoch.load(Ordering::Acquire),
             last_rx_at: None,
         };
@@ -1068,17 +1135,63 @@ impl AudioMixer {
                     ull.seen_playback_epoch = epoch;
                     while ull.consumer.pop().is_ok() {}
                     ull.jitter.reset();
+                    ull.lpc.reset();
+                    ull.was_plc = false;
+                    ull.dtx_paused = false;
+                    ull.fade_in_pos = 0;
                     ull.last_rx_at = None;
                 }
                 let mut pcm = [0.0_f32; 480];
+                let mut prev_pcm = [0.0_f32; 480];
                 let mut got_packet = false;
                 while let Ok(pkt) = ull.consumer.pop() {
+                    if pkt.header.dtx_silence {
+                        ull.dtx_paused = true;
+                        continue;
+                    }
+                    ull.dtx_paused = false;
                     let frame_len = pkt.header.cadence.samples_48k().min(480);
                     let decode_started = Instant::now();
-                    if let Some(decoded_len) =
-                        ull.decoder
-                            .decode(&pkt.payload[..pkt.payload_len], frame_len, &mut pcm[..frame_len])
-                    {
+                    let decoded_len = match pkt.header.codec {
+                        zabor_dsp::jitter::UllCodec::Adpcm => {
+                            let block_len = zabor_dsp::adpcm::AdpcmEncoder::encoded_len(frame_len);
+                            if pkt.header.has_redundant_prev
+                                && pkt.payload_len >= block_len.saturating_mul(2)
+                                && ull.jitter.needs_previous_seq(&pkt.header)
+                            {
+                                if let Some(prev_n) = zabor_dsp::adpcm::decode_adpcm_block(
+                                    &pkt.payload[block_len..block_len * 2],
+                                    frame_len,
+                                    &mut prev_pcm[..frame_len],
+                                ) {
+                                    if ull.jitter.push_recovered_previous(
+                                        pkt.header.seq.wrapping_sub(1),
+                                        &prev_pcm[..prev_n],
+                                    ) {
+                                        self.controls
+                                            .diagnostics_ull_rx_fec_recovered
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            if pkt.payload_len >= block_len {
+                                zabor_dsp::adpcm::decode_adpcm_block(
+                                    &pkt.payload[..block_len],
+                                    frame_len,
+                                    &mut pcm[..frame_len],
+                                )
+                            } else {
+                                None
+                            }
+                        }
+                        zabor_dsp::jitter::UllCodec::Opus => ull.decoder.decode(
+                            &pkt.payload[..pkt.payload_len],
+                            frame_len,
+                            &mut pcm[..frame_len],
+                        ),
+                    };
+                    if let Some(decoded_len) = decoded_len {
+                        ull.last_codec = pkt.header.codec;
                         let decode_us = decode_started
                             .elapsed()
                             .as_micros()
@@ -1106,6 +1219,14 @@ impl AudioMixer {
                 if got_packet {
                     ull.last_rx_at = Some(now);
                 }
+                if ull.dtx_paused && ull.jitter.buffered_samples() == 0 {
+                    ull.jitter.reset();
+                    ull.lpc.reset();
+                    ull.was_plc = false;
+                    ull.fade_in_pos = 0;
+                    ull.last_rx_at = None;
+                    continue;
+                }
                 let ull_active = ull
                     .last_rx_at
                     .is_some_and(|t| now.saturating_duration_since(t) < ULL_RX_WATCHDOG);
@@ -1113,11 +1234,19 @@ impl AudioMixer {
                     if ull.jitter.buffered_samples() > 0 {
                         ull.jitter.reset();
                     }
+                    ull.lpc.reset();
+                    ull.was_plc = false;
+                    ull.dtx_paused = false;
+                    ull.fade_in_pos = 0;
                     continue;
                 }
                 any_ull_rx_active = true;
                 if muted {
                     ull.jitter.reset();
+                    ull.lpc.reset();
+                    ull.was_plc = false;
+                    ull.dtx_paused = false;
+                    ull.fade_in_pos = 0;
                     continue;
                 }
                 active_voice_lanes = active_voice_lanes.saturating_add(1);
@@ -1129,25 +1258,57 @@ impl AudioMixer {
                     let take = (total_frames - offset).min(480);
                     match ull.jitter.pop_into(&mut out_chunk[..take]) {
                         PopAction::Samples(n) if n > 0 => {
+                            if ull.was_plc {
+                                ull.lpc.apply_recovery_crossfade(&mut out_chunk[..n]);
+                                ull.was_plc = false;
+                            }
+                            ull.lpc.push_clean(&out_chunk[..n]);
+                            const ULL_LANE_FADE_IN: usize = 240;
                             let frames_slice = &mut stereo[offset * 2..(offset + n) * 2];
                             for (frame, &sample) in
                                 frames_slice.as_chunks_mut::<2>().0.iter_mut().zip(&out_chunk[..n])
                             {
-                                let s = sample * gain;
+                                let ramp = if ull.fade_in_pos < ULL_LANE_FADE_IN {
+                                    let t = ull.fade_in_pos as f32 / ULL_LANE_FADE_IN as f32;
+                                    ull.fade_in_pos += 1;
+                                    0.5 * (1.0 - (std::f32::consts::PI * t).cos())
+                                } else {
+                                    1.0
+                                };
+                                let s = sample * gain * ramp;
                                 frame[0] += s;
                                 frame[1] += s;
                             }
+                            offset += n;
                         }
                         PopAction::Plc {
                             samples,
                             gain: plc_gain,
                         } => {
+                            if ull.dtx_paused {
+                                ull.jitter.reset();
+                                ull.lpc.reset();
+                                ull.was_plc = false;
+                                ull.fade_in_pos = 0;
+                                ull.last_rx_at = None;
+                                break;
+                            }
+                            ull.was_plc = true;
                             self.controls
                                 .diagnostics_ull_rx_plc_frames
                                 .fetch_add(1, Ordering::Relaxed);
                             let n = samples.min(take);
-                            if let Some(decoded_plc) = ull.decoder.decode_plc(n, &mut plc_chunk[..n])
+                            let decoded_plc = if ull.last_codec == zabor_dsp::jitter::UllCodec::Opus
+                                && matches!(n, 120 | 240 | 480)
                             {
+                                ull.decoder.decode_plc(n, &mut plc_chunk[..n])
+                            } else if n > 0 {
+                                ull.lpc.synthesize(&mut plc_chunk[..n], 1.0);
+                                Some(n)
+                            } else {
+                                None
+                            };
+                            if let Some(decoded_plc) = decoded_plc {
                                 let frames_slice =
                                     &mut stereo[offset * 2..(offset + decoded_plc) * 2];
                                 let total_gain = gain * plc_gain;
@@ -1161,11 +1322,18 @@ impl AudioMixer {
                                     frame[0] += s;
                                     frame[1] += s;
                                 }
+                                offset += decoded_plc.max(n).max(1);
+                            } else {
+                                offset += n.max(1);
                             }
                         }
-                        _ => {}
+                        PopAction::Silence(n) => {
+                            offset += n.min(take).max(1);
+                        }
+                        _ => {
+                            offset += take;
+                        }
                     }
-                    offset += take;
                 }
                 max_jitter_buffered_samples =
                     max_jitter_buffered_samples.max(ull.jitter.buffered_samples());
@@ -1335,5 +1503,125 @@ impl Drop for AudioMixer {
                 lane.stop();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zabor_dsp::adpcm::AdpcmEncoder;
+    use zabor_dsp::jitter::{FrameCadence, UllCodec, ULTRA_VOICE_VERSION};
+
+    #[test]
+    fn partial_ull_render_block_conceals_tail_with_lpc_instead_of_silence() {
+        let controls = Arc::new(AudioControls::new(AudioSettings::default()));
+        let mixer = AudioMixer::new(controls.clone());
+        let (mut eng, _ev) = crate::media::MediaEngine::new_data_only("local".into());
+        eng.authorize_peers(vec!["peer".into()]);
+        let lifetime = crate::media::PeerLifetime::test_alive();
+        let peer_loss = Arc::new(AtomicU8::new(0));
+        let local_loss = Arc::new(AtomicU8::new(0));
+        let handle = mixer
+            .add_ull_rx_lane("ull:peer".into(), "peer", lifetime, peer_loss, local_loss)
+            .unwrap();
+
+        let mut enc = AdpcmEncoder::new();
+        let mut buf = [0u8; 64];
+        for seq in 0..8u16 {
+            let pcm: Vec<f32> = (0..96)
+                .map(|i| {
+                    let t = (usize::from(seq) * 96 + i) as f32 / 48_000.0;
+                    0.35 * (std::f32::consts::TAU * 180.0 * t).sin()
+                })
+                .collect();
+            let len = enc.encode_block(&pcm, &mut buf).unwrap();
+            let hdr = UltraVoiceHeader {
+                version: ULTRA_VOICE_VERSION,
+                cadence: FrameCadence::Ms2,
+                dtx_silence: false,
+                codec: UllCodec::Adpcm,
+                has_redundant_prev: false,
+                cap_adpcm: true,
+                seq,
+                capture_epoch: 1,
+                timestamp_samples: u32::from(seq) * 96,
+                rx_loss_pct: 0,
+            };
+            handle.push_packet(hdr, &buf[..len], u64::from(seq) * 2_000);
+        }
+
+        let mut out = [0.0_f32; 480 * 2];
+        mixer.render_pcm(&mut out);
+        assert_eq!(controls.diagnostics_ull_rx_packets.load(Ordering::Acquire), 8);
+
+        let mut out_partial = [0.0_f32; 480 * 2];
+        mixer.render_pcm(&mut out_partial);
+        assert!(controls.diagnostics_ull_rx_plc_frames.load(Ordering::Acquire) >= 1);
+        let tail_energy: f32 = out_partial[280 * 2..460 * 2]
+            .iter()
+            .map(|s| s * s)
+            .sum();
+        assert!(
+            tail_energy > 1e-4,
+            "partial block tail must be filled by LPC concealment, not zeros: {tail_energy}"
+        );
+    }
+
+    #[test]
+    fn ull_dtx_pause_drains_cleanly_without_false_plc() {
+        let controls = Arc::new(AudioControls::new(AudioSettings::default()));
+        let mixer = AudioMixer::new(controls.clone());
+        let (mut eng, _ev) = crate::media::MediaEngine::new_data_only("local".into());
+        eng.authorize_peers(vec!["peer".into()]);
+        let lifetime = crate::media::PeerLifetime::test_alive();
+        let peer_loss = Arc::new(AtomicU8::new(0));
+        let local_loss = Arc::new(AtomicU8::new(0));
+        let handle = mixer
+            .add_ull_rx_lane("ull:peer".into(), "peer", lifetime, peer_loss, local_loss)
+            .unwrap();
+
+        let mut enc = AdpcmEncoder::new();
+        let mut buf = [0u8; 64];
+        for seq in 0..8u16 {
+            let pcm: Vec<f32> = (0..96)
+                .map(|i| {
+                    let t = (usize::from(seq) * 96 + i) as f32 / 48_000.0;
+                    0.35 * (std::f32::consts::TAU * 180.0 * t).sin()
+                })
+                .collect();
+            let len = enc.encode_block(&pcm, &mut buf).unwrap();
+            let hdr = UltraVoiceHeader {
+                version: ULTRA_VOICE_VERSION,
+                cadence: FrameCadence::Ms2,
+                dtx_silence: false,
+                codec: UllCodec::Adpcm,
+                has_redundant_prev: false,
+                cap_adpcm: true,
+                seq,
+                capture_epoch: 1,
+                timestamp_samples: u32::from(seq) * 96,
+                rx_loss_pct: 0,
+            };
+            handle.push_packet(hdr, &buf[..len], u64::from(seq) * 2_000);
+        }
+        handle.push_dtx(UltraVoiceHeader {
+            version: ULTRA_VOICE_VERSION,
+            cadence: FrameCadence::Ms2,
+            dtx_silence: true,
+            codec: UllCodec::Adpcm,
+            has_redundant_prev: false,
+            cap_adpcm: true,
+            seq: 8,
+            capture_epoch: 1,
+            timestamp_samples: 8 * 96,
+            rx_loss_pct: 0,
+        });
+
+        let mut out = [0.0_f32; 480 * 2];
+        mixer.render_pcm(&mut out);
+        mixer.render_pcm(&mut out);
+        mixer.render_pcm(&mut out);
+        assert_eq!(controls.diagnostics_ull_rx_packets.load(Ordering::Acquire), 8);
+        assert_eq!(controls.diagnostics_ull_rx_plc_frames.load(Ordering::Acquire), 0);
     }
 }

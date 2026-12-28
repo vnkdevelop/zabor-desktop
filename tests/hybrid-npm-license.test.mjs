@@ -2,15 +2,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { runCmd } from '../scripts/hybrid/private-package.mjs';
+import { runCmd } from '../scripts/hybrid/hybrid-package.mjs';
 
 const repository = path.resolve('.');
 const cache = path.join(process.env.LOCALAPPDATA, 'npm-cache/_cacache');
 const source = path.join(repository, 'licenses/hybrid');
-const checker = path.join(repository, 'scripts/hybrid/private-npm-license-check.py');
+const checker = path.join(repository, 'scripts/hybrid/hybrid-npm-license-check.py');
 
 function temporary(body) {
-  const root = fs.mkdtempSync(path.join(process.env.LOCALAPPDATA, 'Temp/hybrid-private-npm-license-test-'));
+  const root = fs.mkdtempSync(path.join(process.env.LOCALAPPDATA, 'Temp/hybrid-npm-license-test-'));
   try {
     fs.cpSync(source, root, { recursive: true, errorOnExist: true, force: false });
     return body(root);
@@ -76,11 +76,11 @@ test('private npm licence supplement refuses neighbouring versions, native ONNX 
     const value = structuredClone(original);
     change(value);
     fs.writeFileSync(manifest, JSON.stringify(value));
-    assert.throws(() => verify(manifest), /^Error: private-package-command-failed$/);
+    assert.throws(() => verify(manifest), /^Error: hybrid-package-command-failed$/);
   }
   fs.writeFileSync(manifest, JSON.stringify(original));
   fs.appendFileSync(path.join(root, original.texts[0].file), 'different');
-  assert.throws(() => verify(manifest), /^Error: private-package-command-failed$/);
+  assert.throws(() => verify(manifest), /^Error: hybrid-package-command-failed$/);
 }));
 
 test('private npm licence checker refuses duplicate JSON, hardlinked files and redirected ancestors without writing evidence', () => temporary(root => {
@@ -91,23 +91,23 @@ test('private npm licence checker refuses duplicate JSON, hardlinked files and r
     original.toString().replace('"file": "lib/env.ts"', '"file": "README.md", "file": "lib/env.ts"')
   ]) {
     fs.writeFileSync(manifest, changed);
-    assert.throws(() => verify(manifest), /^Error: private-package-command-failed$/);
+    assert.throws(() => verify(manifest), /^Error: hybrid-package-command-failed$/);
   }
   fs.writeFileSync(manifest, original);
   const alias = path.join(root, 'alias.json');
   fs.linkSync(manifest, alias);
-  assert.throws(() => verify(manifest), /^Error: private-package-command-failed$/);
+  assert.throws(() => verify(manifest), /^Error: hybrid-package-command-failed$/);
   fs.unlinkSync(alias);
   const text = path.join(root, JSON.parse(original).texts[0].file);
   const textAlias = path.join(root, 'alias.txt');
   fs.linkSync(text, textAlias);
-  assert.throws(() => verify(manifest), /^Error: private-package-command-failed$/);
+  assert.throws(() => verify(manifest), /^Error: hybrid-package-command-failed$/);
   fs.unlinkSync(textAlias);
   const redirected = path.join(root, 'redirected');
   fs.symlinkSync(source, redirected, 'junction');
-  assert.throws(() => verify(path.join(redirected, 'npm-supplements.json')), /^Error: private-package-command-failed$/);
+  assert.throws(() => verify(path.join(redirected, 'npm-supplements.json')), /^Error: hybrid-package-command-failed$/);
   assert.equal(fs.existsSync(path.join(root, 'release-manifest.json')), false);
-  assert.equal(fs.existsSync(path.join(root, 'private-package-report.json')), false);
+  assert.equal(fs.existsSync(path.join(root, 'hybrid-package-report.json')), false);
 }));
 
 test('private npm licence checker authenticates cache bytes, rejects cache aliases and creates no expanded archive or pycache', () => temporary(root => {
@@ -123,19 +123,19 @@ test('private npm licence checker authenticates cache bytes, rejects cache alias
   const first = archivePath(localCache, entries[0].integrity);
   const alias = path.join(root, 'archive-alias');
   fs.linkSync(first, alias);
-  assert.throws(() => verify(manifest, localCache), /^Error: private-package-command-failed$/);
+  assert.throws(() => verify(manifest, localCache), /^Error: hybrid-package-command-failed$/);
   fs.unlinkSync(alias);
   const redirected = path.join(root, 'redirected-cache');
   fs.symlinkSync(localCache, redirected, 'junction');
-  assert.throws(() => verify(manifest, redirected), /^Error: private-package-command-failed$/);
+  assert.throws(() => verify(manifest, redirected), /^Error: hybrid-package-command-failed$/);
   for (const item of entries) {
     const target = archivePath(localCache, item.integrity);
     fs.appendFileSync(target, 'corrupt');
-    assert.throws(() => verify(manifest, localCache), /^Error: private-package-command-failed$/);
+    assert.throws(() => verify(manifest, localCache), /^Error: hybrid-package-command-failed$/);
     fs.copyFileSync(archivePath(cache, item.integrity), target);
   }
   fs.unlinkSync(first);
-  assert.throws(() => verify(manifest, localCache), /^Error: private-package-command-failed$/);
+  assert.throws(() => verify(manifest, localCache), /^Error: hybrid-package-command-failed$/);
   assert.equal(fs.existsSync(path.join(root, 'package')), false);
   assert.equal(fs.existsSync(path.join(root, '__pycache__')), false);
   assert.equal(fs.existsSync(path.join(repository, 'scripts/hybrid/__pycache__')), false);
@@ -156,11 +156,11 @@ test('private npm licence checker reads the actual lock and rejects changed vers
       const value = structuredClone(original);
       value.packages[`node_modules/${name}`][field] = field === 'version' ? '1.27.1' : value.packages[name === 'guid-typescript' ? 'node_modules/onnxruntime-web' : 'node_modules/guid-typescript'].integrity;
       fs.writeFileSync(lockPath, JSON.stringify(value));
-      assert.throws(invoke, /^Error: private-package-command-failed$/);
+      assert.throws(invoke, /^Error: hybrid-package-command-failed$/);
     }
   }
   fs.writeFileSync(lockPath, JSON.stringify(original).replace('"packages":{', '"packages":{},"packages":{'));
-  assert.throws(invoke, /^Error: private-package-command-failed$/);
+  assert.throws(invoke, /^Error: hybrid-package-command-failed$/);
 }));
 
 test('private npm archive reader rejects duplicate, empty, oversized and linked entries and duplicate archive metadata keys', () => temporary(root => {

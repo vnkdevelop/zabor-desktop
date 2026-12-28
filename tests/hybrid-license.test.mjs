@@ -2,15 +2,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { runCmd } from '../scripts/hybrid/private-package.mjs';
+import { runCmd } from '../scripts/hybrid/hybrid-package.mjs';
 
 const repository = path.resolve('.');
 const cache = path.join(process.env.USERPROFILE, '.cargo/registry/cache/index.crates.io-1949cf8c6b5b557f');
 const source = path.join(repository, 'licenses/hybrid');
-const checker = path.join(repository, 'scripts/hybrid/private-license-check.py');
+const checker = path.join(repository, 'scripts/hybrid/hybrid-license-check.py');
 
 function temporary(body) {
-  const root = fs.mkdtempSync(path.join(process.env.LOCALAPPDATA, 'Temp/hybrid-private-license-test-'));
+  const root = fs.mkdtempSync(path.join(process.env.LOCALAPPDATA, 'Temp/hybrid-license-test-'));
   try {
     fs.cpSync(source, root, { recursive: true, errorOnExist: true, force: false });
     return body(root);
@@ -54,33 +54,33 @@ test('private licence supplement refuses wrong revisions, package closure, copie
     const value = structuredClone(original);
     change(value);
     fs.writeFileSync(manifest, JSON.stringify(value));
-    assert.throws(() => verify(manifest), /^Error: private-package-command-failed$/);
+    assert.throws(() => verify(manifest), /^Error: hybrid-package-command-failed$/);
   }
   fs.writeFileSync(manifest, JSON.stringify(original));
   const text = path.join(root, original.texts[0].file);
   fs.appendFileSync(text, 'different');
-  assert.throws(() => verify(manifest), /^Error: private-package-command-failed$/);
+  assert.throws(() => verify(manifest), /^Error: hybrid-package-command-failed$/);
 }));
 
 test('private licence checker refuses duplicate JSON, hardlinked files and redirected ancestors without writing evidence', () => temporary(root => {
   const manifest = path.join(root, 'supplements.json');
   const original = fs.readFileSync(manifest);
   fs.writeFileSync(manifest, original.toString().replace('"legalApproval": false', '"legalApproval": true, "legalApproval": false'));
-  assert.throws(() => verify(manifest), /^Error: private-package-command-failed$/);
+  assert.throws(() => verify(manifest), /^Error: hybrid-package-command-failed$/);
   fs.writeFileSync(manifest, original);
   const alias = path.join(root, 'alias.json');
   fs.linkSync(manifest, alias);
-  assert.throws(() => verify(manifest), /^Error: private-package-command-failed$/);
+  assert.throws(() => verify(manifest), /^Error: hybrid-package-command-failed$/);
   fs.unlinkSync(alias);
   const text = path.join(root, JSON.parse(original).texts[0].file);
   fs.linkSync(text, path.join(root, 'alias.txt'));
-  assert.throws(() => verify(manifest), /^Error: private-package-command-failed$/);
+  assert.throws(() => verify(manifest), /^Error: hybrid-package-command-failed$/);
   fs.unlinkSync(path.join(root, 'alias.txt'));
   const redirected = path.join(root, 'redirected');
   fs.symlinkSync(source, redirected, 'junction');
-  assert.throws(() => verify(path.join(redirected, 'supplements.json')), /^Error: private-package-command-failed$/);
+  assert.throws(() => verify(path.join(redirected, 'supplements.json')), /^Error: hybrid-package-command-failed$/);
   assert.equal(fs.existsSync(path.join(root, 'release-manifest.json')), false);
-  assert.equal(fs.existsSync(path.join(root, 'private-package-report.json')), false);
+  assert.equal(fs.existsSync(path.join(root, 'hybrid-package-report.json')), false);
 }));
 
 test('private licence checker authenticates cached crate archive bytes and creates no expanded archive or pycache', () => temporary(root => {
@@ -94,7 +94,7 @@ test('private licence checker authenticates cached crate archive bytes and creat
   }
   assert.equal(verify(manifest, localCache).components, 4);
   fs.appendFileSync(path.join(localCache, 'webview2-com-0.39.1.crate'), 'corrupt');
-  assert.throws(() => verify(manifest, localCache), /^Error: private-package-command-failed$/);
+  assert.throws(() => verify(manifest, localCache), /^Error: hybrid-package-command-failed$/);
   assert.deepEqual(fs.readdirSync(localCache).sort(), entries.map(item => `${item.package}-${item.version}.crate`).sort());
   assert.equal(fs.existsSync(path.join(root, '__pycache__')), false);
 }));
@@ -117,9 +117,9 @@ test('selectors supplement binds the official MPL text to the exact published so
     const value = structuredClone(original);
     change(value.texts[index]);
     fs.writeFileSync(manifest, JSON.stringify(value));
-    assert.throws(() => verify(manifest), /^Error: private-package-command-failed$/);
+    assert.throws(() => verify(manifest), /^Error: hybrid-package-command-failed$/);
   }
   fs.writeFileSync(manifest, JSON.stringify(original));
   fs.appendFileSync(path.join(root, original.texts[index].file), 'changed');
-  assert.throws(() => verify(manifest), /^Error: private-package-command-failed$/);
+  assert.throws(() => verify(manifest), /^Error: hybrid-package-command-failed$/);
 }));

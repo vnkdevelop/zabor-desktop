@@ -1,13 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { inspectPe } from './private-pe.mjs';
-import { noReparseChain, policy, runCmd, scanFiles, sha256, verifyPrivateFrontend, verifyToolchain } from './private-package.mjs';
-import { collectHybridLegal } from './private-stage-release.mjs';
+import { inspectPe } from './hybrid-pe.mjs';
+import { noReparseChain, policy, runCmd, scanFiles, sha256, verifyProductionFrontend, verifyToolchain } from './hybrid-package.mjs';
+import { collectHybridLegal } from './hybrid-stage-release.mjs';
 import { bootstrapper, verifyBootstrapper } from './standard-webview.mjs';
 import { collectRuntime, runtimeVersion } from './standard-runtime.mjs';
 
-export const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+export const repository = fs.realpathSync.native(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'));
 const pkg = JSON.parse(fs.readFileSync(path.join(repository, 'package.json'), 'utf8'));
 const rawConfig = JSON.parse(fs.readFileSync(path.join(repository, 'src-tauri/tauri.hybrid.conf.json'), 'utf8'));
 export const configuration = { ...rawConfig, version: pkg.version };
@@ -57,7 +57,7 @@ function resolveNsis() {
 }
 
 export function checkBuild() {
-  if (process.platform !== 'win32' || configuration.identifier !== 'com.zabor.hybrid'
+  if (process.platform !== 'win32' || configuration.identifier !== 'com.zabor.desktop'
       || !versionPattern.test(configuration.version)) throw new Error('hybrid-build-configuration-invalid');
   for (const file of [cargo, 'node_modules/vite/bin/vite.js', 'build/icon.ico', 'scripts/hybrid/standard-installer.nsi', 'rust/Cargo.lock']) {
     if (!fs.existsSync(path.resolve(repository, file))) throw new Error('hybrid-build-prerequisite-missing');
@@ -100,11 +100,13 @@ export function build({ installerOnly = false, install = false } = {}) {
     runCmd([cargo, 'build', '--manifest-path', 'rust/Cargo.toml', '-p', 'zabor-hybrid-prototype', '--bin', 'zabor-hybrid-updater', '--release', '--target', target,
       '--no-default-features', '--features', 'hybrid-standard', '--locked', ...offlineFlag], repository, environment);
   }
-  const frontend = verifyPrivateFrontend(path.join(repository, 'dist/hybrid-standard'));
+  const frontend = verifyProductionFrontend(path.join(repository, 'dist/hybrid-standard'));
   const bytes = fs.readFileSync(noReparseChain(executable));
   const pe = inspectPe(bytes);
   if (pe.dll || pe.subsystem !== 2 || pe.version?.strings.ProductName !== configuration.productName
-      || pe.version?.strings.ProductVersion !== configuration.version) throw new Error('hybrid-build-executable-invalid');
+      || pe.version?.strings.ProductVersion !== configuration.version
+      || pe.version?.strings.CompanyName !== 'vnkdevelop'
+      || pe.version?.strings.LegalCopyright !== 'Copyright © 2026 ZABOR') throw new Error('hybrid-build-executable-invalid');
   const current = sourceSeal();
   if (JSON.stringify(initial) !== JSON.stringify(current)) throw new Error('hybrid-build-source-changed');
   const updaterExecutable = path.join(repository, 'rust/target', target, 'release/zabor-hybrid-updater.exe');
@@ -144,7 +146,7 @@ export function build({ installerOnly = false, install = false } = {}) {
         if (fs.existsSync(fullRoot)) fs.rmSync(fullRoot, { recursive: true, force: true });
       }
     }
-    fs.copyFileSync(executable, path.join(payload, 'zabor-hybrid.exe'));
+    fs.copyFileSync(executable, path.join(payload, 'ZABOR.exe'));
     fs.copyFileSync(updaterExecutable, path.join(payload, 'zabor-hybrid-updater.exe'));
     const registry = path.join(cargoHome, 'registry/src');
     const loader = fs.readdirSync(registry).map(index => path.join(registry, index, 'webview2-com-sys-0.39.1/x64/WebView2Loader.dll')).find(fs.existsSync);
@@ -156,8 +158,8 @@ export function build({ installerOnly = false, install = false } = {}) {
       const aLegal = a.path.startsWith('legal/') ? 1 : 0;
       const bLegal = b.path.startsWith('legal/') ? 1 : 0;
       if (aLegal !== bLegal) return aLegal - bLegal;
-      if (a.path === 'zabor-hybrid.exe') return -1;
-      if (b.path === 'zabor-hybrid.exe') return 1;
+      if (a.path === 'ZABOR.exe') return -1;
+      if (b.path === 'ZABOR.exe') return 1;
       return a.path.localeCompare(b.path);
     });
     const binaryNames = new Set(inventory.filter(item => /\.(exe|dll)$/i.test(item.path)).map(item => path.basename(item.path).toLowerCase()));
@@ -198,15 +200,16 @@ export function build({ installerOnly = false, install = false } = {}) {
     const setup = fs.readFileSync(compiled);
     fs.writeFileSync(output, setup, { flag: 'wx' });
     const files = [{ path: artifactName, size: setup.length, sha256: sha256(setup) }];
+    const updateChannel = configuration.version.includes('-beta') ? 'beta' : 'stable';
     const report = { schemaVersion: 1, identifier: configuration.identifier, product: configuration.productName, version: configuration.version,
       runtime: 'tauri-rust', builtAt: new Date().toISOString(), source: repository, sourceSealSha256: sha256(Buffer.from(JSON.stringify(final))),
       executableSha256: sha256(bytes), frontend, payload: inventory, files, server: 'existing-standard-api', clientActivation: 'none', secretBundled: false,
       profileNamespace: 'zabor-desktop-hybrid', webviewBootstrapper: bootstrapper, appLocalVcRuntime: runtimeVersion, localTestingAllowed: true, fullReleaseAccepted: false, publication: 'not-performed',
-      updaterArtifacts: true, updateChannel: 'hybrid-beta', updateManifest: 'zabor-hybrid-manifest.json', publisherSigned: false };
+      updaterArtifacts: true, updateChannel, updateManifest: 'zabor-hybrid-manifest.json', publisherSigned: false };
     fs.writeFileSync(path.join(outputRoot, 'hybrid-package-report.json'), JSON.stringify(report, null, 2) + '\n');
     fs.writeFileSync(path.join(outputRoot, 'SHA256SUMS'), files.map(item => `${item.sha256}  ${item.path}`).join('\n') + '\n');
     fs.writeFileSync(path.join(outputRoot, 'zabor-hybrid-manifest.json'), JSON.stringify({ manifestVersion: 1, identifier: configuration.identifier,
-      channel: 'hybrid-beta', version: configuration.version, platform: 'win32', architecture: 'x64', dataSchema: 1, minimumDataSchema: 1, maximumDataSchema: 1,
+      channel: updateChannel, version: configuration.version, platform: 'win32', architecture: 'x64', dataSchema: 1, minimumDataSchema: 1, maximumDataSchema: 1,
       artifact: { name: artifactName, size: setup.length, sha256: sha256(setup) } }, null, 2) + '\n');
     verifyPackage();
     if (install) runCmd([output], repository, environment);

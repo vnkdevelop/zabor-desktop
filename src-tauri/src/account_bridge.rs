@@ -1924,10 +1924,6 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    pub(crate) fn private_update_profile(&self) -> Option<Arc<zabor_native::profile::Profile>> {
-        self.persistent_owner.as_ref().map(|owner| owner.profile())
-    }
-
     pub(crate) fn admission_version(&self) -> &str {
         &self.admission_version
     }
@@ -1955,23 +1951,20 @@ impl Bridge {
     }
 
     pub fn production(
-        configuration: &crate::private_startup::Configuration,
+        configuration: &crate::hybrid_startup::Configuration,
         owner: Arc<crate::persistent_profile::Ownership>,
     ) -> Result<Self, Error> {
         let endpoint =
-            crate::private_startup::Configuration::validate_endpoint(configuration.endpoint())
-                .map_err(|_| Error::new("private-production-endpoint-required"))?;
+            crate::hybrid_startup::Configuration::validate_endpoint(configuration.endpoint())
+                .map_err(|_| Error::new("hybrid-production-endpoint-required"))?;
         if !owner.matches(configuration) {
-            return Err(Error::new("private-production-profile-owner-required"));
+            return Err(Error::new("hybrid-production-profile-owner-required"));
         }
         if !cfg!(feature = "neural-dsp") {
-            return Err(Error::new("private-production-neural-dsp-feature-required"));
+            return Err(Error::new("hybrid-production-neural-dsp-feature-required"));
         }
-        let version = configuration.version().map_err(|_| Error::new("private-admission-version-required"))?;
-        #[cfg(feature = "hybrid-standard")]
-        return Self::new(endpoint, Some(owner), true).with_hybrid_version(&version);
-        #[cfg(not(feature = "hybrid-standard"))]
-        Self::new(endpoint, Some(owner), true).with_private_admission(&version)
+        let version = configuration.version().map_err(|_| Error::new("hybrid-version-required"))?;
+        Self::new(endpoint, Some(owner), true).with_hybrid_version(&version)
     }
 
     fn new(
@@ -2001,17 +1994,6 @@ impl Bridge {
         }
     }
 
-    pub fn with_private_admission(mut self, version: &str) -> Result<Self, Error> {
-        zabor_native::private_update::InstalledState::new(version, 1, 0)
-            .map_err(|_| Error::new("private-admission-version-required"))?;
-        if self.persistent_owner.is_none() || self.state.lock().map_err(|_| Error::new("state-unavailable"))?.generation != 0 {
-            return Err(Error::new("private-admission-original-owner-required"));
-        }
-        self.admission_version = version.into();
-        Ok(self)
-    }
-
-    #[cfg(feature = "hybrid-standard")]
     fn with_hybrid_version(mut self, version: &str) -> Result<Self, Error> {
         if !zabor_native::release::hybrid_version(version) {
             return Err(Error::new("hybrid-version-required"));
@@ -2347,24 +2329,6 @@ impl Bridge {
             return Err(Error::new("stale-session"));
         }
         Ok(session.generation)
-    }
-
-    pub async fn initialize_health_probe(&self) -> Result<(), Error> {
-        let owner = self.persistent_owner.as_ref().ok_or_else(|| Error::new("native-session-startup-owner-required"))?;
-        let _lane = self.lane.try_acquire().map_err(|_| Error::new("busy"))?;
-        let profile = owner.profile();
-        profile.read_settings().map_err(|_| Error::new("native-profile-store-unavailable"))?;
-        let application = Application::start_with_admission_version(
-            self.endpoint.clone(),
-            Some(profile),
-            Arc::new(|_| {}),
-            Arc::new(|_| {}),
-            self.file_dialogs.get().cloned(),
-            &self.admission_version,
-        )
-        .map_err(|_| Error::new("application-unavailable"))?;
-        application.stop_token().cancel();
-        Ok(())
     }
 
     pub async fn stream_state(&self, generation: u32, owner: &str) -> Result<Option<crate::stream_contract::Snapshot>, crate::stream_contract::Error> {
@@ -3800,7 +3764,7 @@ mod tests {
             .prefix("zabor-hybrid-persistent-bridge-")
             .tempdir()
             .unwrap();
-        let namespace = crate::private_startup::PROFILE_NAMESPACE;
+        let namespace = crate::hybrid_startup::PROFILE_NAMESPACE;
         let owner = Arc::new(
             crate::persistent_profile::Ownership::open(
                 &root
@@ -3850,35 +3814,12 @@ mod tests {
         assert_eq!(code, "not-authenticated");
     }
 
-    #[cfg(debug_assertions)]
-    #[tokio::test]
-    async fn private_admission_version_is_bound_before_original_session_and_never_uses_native_beta_default() {
-        let root = tempfile::Builder::new().prefix("zabor-hybrid-private-version-")
-            .tempdir().unwrap();
-        let namespace = crate::private_startup::PROFILE_NAMESPACE;
-        let owner = Arc::new(crate::persistent_profile::Ownership::open(
-            &root.path().join(namespace).join("native-profile"),
-            &root.path().join(namespace).join("webview")).unwrap());
-        let mut bridge = Bridge::fixture("http://127.0.0.1:1234/zabor_v3".into()).unwrap();
-        bridge.set_persistent_owner(owner.clone()).unwrap();
-        let bridge = bridge.with_private_admission("3.7.2-private.1").unwrap();
-        assert_eq!(bridge.admission_version(), "3.7.2-private.1");
-        let session = bridge.session(bridge.revision().unwrap()).await.unwrap();
-        bridge.shutdown().await.unwrap();
-        assert!(bridge.with_private_admission("3.7.2-private.2").is_err());
-        drop(session);
-        drop(owner);
-        root.close().unwrap();
-        assert!(Bridge::fixture("http://127.0.0.1:1234/zabor_v3".into()).unwrap()
-            .with_private_admission("3.8.0-rust").is_err());
-    }
-
     #[cfg(feature = "hybrid-standard")]
     #[test]
     fn standard_factory_accepts_its_version_without_private_admission_before_any_session() {
         let root = tempfile::Builder::new().prefix("zabor-hybrid-standard-version-")
             .tempdir().unwrap();
-        let namespace = crate::private_startup::PROFILE_NAMESPACE;
+        let namespace = crate::hybrid_startup::PROFILE_NAMESPACE;
         let owner = Arc::new(crate::persistent_profile::Ownership::open(
             &root.path().join(namespace).join("native-profile"),
             &root.path().join(namespace).join("webview")).unwrap());
@@ -3963,7 +3904,7 @@ mod tests {
         assert!(weak.upgrade().is_some());
         assert!(matches!(
             crate::persistent_profile::Ownership::open(&native, &webview),
-            Err(crate::private_startup::Error::ProfileLocked)
+            Err(crate::hybrid_startup::Error::ProfileLocked)
         ));
         drop(session);
         tokio::time::timeout(Duration::from_secs(3), async {

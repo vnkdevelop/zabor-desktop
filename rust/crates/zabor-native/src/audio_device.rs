@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use wasapi::{
     AudioClient, AudioClientProperties, Device, DeviceEnumerator, DeviceState, Direction,
-    SampleType, StreamCategory, StreamMode, StreamOption, TimingMode, WasapiError, WaveFormat,
+    SampleType, ShareMode, StreamCategory, StreamMode, StreamOption, TimingMode, WasapiError,
+    WaveFormat,
 };
 use zabor_dsp::jitter::Resampler48;
 
@@ -330,8 +331,19 @@ fn category_code(cat: StreamCategory) -> u8 {
     match cat {
         StreamCategory::GameChat => 1,
         StreamCategory::Communications => 2,
+        StreamCategory::GameEffects => 3,
+        StreamCategory::Speech => 4,
+        StreamCategory::Other => 5,
         _ => 0,
     }
+}
+
+fn period_to_us(frames: u32, sample_rate: u32) -> u32 {
+    ((u64::from(frames) * 1_000_000) / u64::from(sample_rate.max(1))) as u32
+}
+
+fn effective_period_us(period_us: u32, sample_rate: u32) -> u32 {
+    period_us.saturating_add(if sample_rate != 48_000 { 2_670 } else { 0 })
 }
 
 fn initialize(
@@ -339,7 +351,7 @@ fn initialize(
     direction: &Direction,
     channels: usize,
     low_latency: bool,
-) -> Result<(AudioClient, wasapi::Handle, Option<usize>, WaveFormat, bool, u8), DeviceError> {
+) -> Result<(AudioClient, wasapi::Handle, Option<usize>, WaveFormat, bool, u8, u32), DeviceError> {
     let format = WaveFormat::new(32, 32, &SampleType::Float, 48000, channels, None);
     if low_latency {
         let candidates = [
@@ -356,7 +368,8 @@ fn initialize(
             (StreamCategory::Speech, false),
             (StreamCategory::Other, false),
         ];
-        let mut best: Option<(StreamCategory, bool, u32)> = None;
+        let mut best: Option<(StreamCategory, bool, WaveFormat, u32, u32, u32)> = None;
+        let mut best_min_period_us: u32 = u32::MAX;
         for (cat, attempt_raw) in candidates {
             let Ok(client) = device.get_iaudioclient() else {
                 continue;
@@ -385,33 +398,100 @@ fn initialize(
             if !sample_type_ok || mix_format.get_nchannels() == 0 {
                 continue;
             }
-            if let Ok(period) = client.get_shared_mode_engine_period(&mix_format) {
-                if period.min > 0 {
-                    let better = match best {
+            let mut fmt_candidates: Vec<WaveFormat> = vec![mix_format.clone()];
+            if matches!(direction, Direction::Render) {
+                let mix_rate = mix_format.get_samplespersec();
+                let mix_ch = mix_format.get_nchannels();
+                let extras = [
+                    WaveFormat::new(32, 32, &SampleType::Float, 48_000, 2, None),
+                    WaveFormat::new(32, 32, &SampleType::Float, mix_rate as usize, 1, None),
+                    WaveFormat::new(32, 32, &SampleType::Float, 48_000, 1, None),
+                ];
+                for cand in extras {
+                    let cand_rate = cand.get_samplespersec();
+                    let cand_ch = cand.get_nchannels();
+                    let same_as_mix = cand_rate == mix_rate
+                        && cand_ch == mix_ch
+                        && matches!(mix_format.get_subformat(), Ok(SampleType::Float))
+                        && mix_format.get_bitspersample() == 32;
+                    if same_as_mix {
+                        continue;
+                    }
+                    let already = fmt_candidates.iter().any(|existing| {
+                        existing.get_samplespersec() == cand_rate
+                            && existing.get_nchannels() == cand_ch
+                            && matches!(existing.get_subformat(), Ok(SampleType::Float))
+                            && existing.get_bitspersample() == 32
+                    });
+                    if !already && matches!(client.is_supported(&cand, &ShareMode::Shared), Ok(None))
+                    {
+                        fmt_candidates.push(cand);
+                    }
+                }
+            }
+            let mut hit_floor = false;
+            for cand in fmt_candidates {
+                let rate = cand.get_samplespersec();
+                let nch = cand.get_nchannels();
+                if let Ok(period) = client.get_shared_mode_engine_period(&cand) {
+                    if period.min == 0 {
+                        continue;
+                    }
+                    let p_us = period_to_us(period.min, rate);
+                    let eff_us = effective_period_us(p_us, rate);
+                    if p_us < best_min_period_us {
+                        best_min_period_us = p_us;
+                    }
+                    let better = match &best {
                         None => true,
-                        Some((_, best_raw, best_min)) => {
-                            period.min < best_min || (period.min == best_min && attempt_raw && !best_raw)
+                        Some((best_cat, best_raw, best_fmt, _, _, best_eff)) => {
+                            if eff_us != *best_eff {
+                                eff_us < *best_eff
+                            } else if attempt_raw != *best_raw {
+                                attempt_raw
+                            } else if (rate == 48_000) != (best_fmt.get_samplespersec() == 48_000)
+                            {
+                                rate == 48_000
+                            } else if (nch >= 2) != (best_fmt.get_nchannels() >= 2) {
+                                nch >= 2
+                            } else {
+                                matches!(cat, StreamCategory::GameChat)
+                                    && !matches!(best_cat, StreamCategory::GameChat)
+                            }
                         }
                     };
                     if better {
-                        best = Some((cat, attempt_raw, period.min));
+                        best = Some((cat, attempt_raw, cand, period.min, p_us, eff_us));
                     }
-                    if attempt_raw && period.min <= 144 {
+                    if attempt_raw && rate == 48_000 && period.min <= 48 && nch >= 2 {
+                        hit_floor = true;
                         break;
                     }
                 }
             }
-        }
-        let mut order: Vec<(StreamCategory, bool)> = Vec::with_capacity(candidates.len() + 1);
-        if let Some((cat, raw, _)) = best {
-            order.push((cat, raw));
-        }
-        for c in candidates {
-            if !order.contains(&c) {
-                order.push(c);
+            if hit_floor {
+                break;
             }
         }
-        for (cat, attempt_raw) in order {
+        let discovered_min_us = if best_min_period_us == u32::MAX {
+            0
+        } else {
+            best_min_period_us
+        };
+        let mut order: Vec<(StreamCategory, bool, Option<WaveFormat>)> =
+            Vec::with_capacity(candidates.len() + 1);
+        if let Some((cat, raw, fmt, _, _, _)) = best {
+            order.push((cat, raw, Some(fmt)));
+        }
+        for (cat, raw) in candidates {
+            if !order
+                .iter()
+                .any(|(c, r, f)| *c == cat && *r == raw && f.is_none())
+            {
+                order.push((cat, raw, None));
+            }
+        }
+        for (cat, attempt_raw, forced_fmt) in order {
             let Ok(mut client) = device.get_iaudioclient() else {
                 continue;
             };
@@ -429,34 +509,43 @@ fn initialize(
             } else {
                 let _ = client.set_properties(props);
             }
-            let Ok(mix_format) = client.get_mixformat() else {
-                continue;
+            let fmt = match forced_fmt {
+                Some(f) => f,
+                None => {
+                    let Ok(mix_format) = client.get_mixformat() else {
+                        continue;
+                    };
+                    let sample_type_ok = matches!(
+                        (mix_format.get_subformat(), mix_format.get_bitspersample()),
+                        (Ok(SampleType::Float), 32) | (Ok(SampleType::Int), 16 | 32)
+                    );
+                    if !sample_type_ok || mix_format.get_nchannels() == 0 {
+                        continue;
+                    }
+                    mix_format
+                }
             };
-            let sample_type_ok = matches!(
-                (mix_format.get_subformat(), mix_format.get_bitspersample()),
-                (Ok(SampleType::Float), 32) | (Ok(SampleType::Int), 16 | 32)
-            );
-            if !sample_type_ok || mix_format.get_nchannels() == 0 {
-                continue;
-            }
-            if let Ok(period) = client.get_shared_mode_engine_period(&mix_format) {
+            if let Ok(period) = client.get_shared_mode_engine_period(&fmt) {
                 if period.min > 0
                     && client
-                        .initialize_shared_audio_stream(
-                            &mix_format,
-                            TimingMode::Events,
-                            period.min,
-                        )
+                        .initialize_shared_audio_stream(&fmt, TimingMode::Events, period.min)
                         .is_ok()
                 {
                     if let Ok(event) = client.set_get_eventhandle() {
+                        let p_us = period_to_us(period.min, fmt.get_samplespersec());
+                        let min_us = if discovered_min_us > 0 {
+                            discovered_min_us.min(p_us)
+                        } else {
+                            p_us
+                        };
                         return Ok((
                             client,
                             event,
                             Some(period.min as usize),
-                            mix_format,
+                            fmt,
                             attempt_raw,
                             category_code(cat),
+                            min_us,
                         ));
                     }
                 }
@@ -476,7 +565,12 @@ fn initialize(
     let event = client.set_get_eventhandle().map_err(|_| DeviceError)?;
     let period = (default > 0 && low_latency)
         .then(|| (default as u64 * 48).div_ceil(10_000) as usize);
-    Ok((client, event, period, format, false, 0))
+    let min_us = if minimum > 0 {
+        (minimum as u64 / 10) as u32
+    } else {
+        0
+    };
+    Ok((client, event, period, format, false, 0, min_us))
 }
 
 #[cfg(test)]
@@ -558,6 +652,7 @@ impl Drop for DeviceWorkerFinished {
 pub struct CaptureStreamStats {
     pub category_code: u8,
     pub period_us: u32,
+    pub min_period_us: u32,
     pub quantum_samples: u32,
     pub sample_rate: u32,
     pub resampling: bool,
@@ -571,7 +666,9 @@ pub struct CaptureStreamStats {
 pub struct RenderStreamStats {
     pub category_code: u8,
     pub period_us: u32,
+    pub min_period_us: u32,
     pub target_padding_us: u32,
+    pub late_write_us: u32,
     pub sample_rate: u32,
     pub resampling: bool,
     pub raw_enabled: bool,
@@ -693,7 +790,7 @@ impl DeviceStream {
                     )
                     .clamp(1, 2)
                 };
-                let (client, event, period, active_fmt, raw_enabled, cat_code) =
+                let (client, event, period, active_fmt, raw_enabled, cat_code, min_period_us) =
                     initialize(&device, &Direction::Capture, channels, low_latency)?;
                 let capture = client.get_audiocaptureclient().map_err(|_| DeviceError)?;
                 let native_rate = active_fmt.get_samplespersec();
@@ -720,6 +817,7 @@ impl DeviceStream {
                 let base_stats = CaptureStreamStats {
                     category_code: cat_code,
                     period_us,
+                    min_period_us,
                     quantum_samples: quantum as u32,
                     sample_rate: native_rate,
                     resampling,
@@ -897,7 +995,7 @@ impl DeviceStream {
                     return Ok(());
                 }
                 let device = select(id, &Direction::Render)?;
-                let (client, event, period, active_fmt, raw_enabled, cat_code) =
+                let (client, event, period, active_fmt, raw_enabled, cat_code, min_period_us) =
                     initialize(&device, &Direction::Render, 2, low_latency)?;
                 let output = client.get_audiorenderclient().map_err(|_| DeviceError)?;
                 let capacity = client.get_buffer_size().map_err(|_| DeviceError)? as usize;
@@ -914,9 +1012,25 @@ impl DeviceStream {
                 let mut target_padding = if low_latency {
                     capacity.min(period_frames.saturating_add(24))
                 } else {
-                    capacity.min(period_frames.saturating_mul(2).max(960))
+                    capacity.min(period_frames.saturating_add(period_frames / 2).max(480))
                 };
-                let period_us = ((period_frames as u64 * 1_000_000) / u64::from(native_rate.max(1))) as u32;
+                let period_us =
+                    ((period_frames as u64 * 1_000_000) / u64::from(native_rate.max(1))) as u32;
+                let late_timer = if low_latency && period_us >= 3_000 {
+                    zabor_desktop_platform::mmcss::HighResWaitableTimer::new()
+                } else {
+                    None
+                };
+                let max_late_write_us = period_us.saturating_sub(1_200);
+                let mut adaptive_ceiling_us = max_late_write_us;
+                let mut late_write_us = if late_timer.is_some() {
+                    period_us.saturating_sub(2_000).min(max_late_write_us)
+                } else {
+                    0
+                };
+                let mut last_underrun_at = Instant::now();
+                let mut last_ramp_at = Instant::now();
+                let mut recent_underrun_at: Option<Instant> = None;
                 let mut resampler = Resampler48::new(48_000, native_rate, 2, 128);
                 let resampling = resampler.as_ref().is_some_and(|r| !r.is_passthrough());
                 let target_padding_us =
@@ -924,7 +1038,9 @@ impl DeviceStream {
                 stats(RenderStreamStats {
                     category_code: cat_code,
                     period_us,
+                    min_period_us,
                     target_padding_us,
+                    late_write_us,
                     sample_rate: native_rate,
                     resampling,
                     raw_enabled,
@@ -944,9 +1060,49 @@ impl DeviceStream {
                 client.start_stream().map_err(|_| DeviceError)?;
                 started();
                 let result = (|| {
+                    const RENDER_FADE_IN_FRAMES: usize = 480;
+                    let mut fade_in_pos = 0usize;
+                    let mut last_stereo = [0.0_f32; 2];
                     let mut last_event = Instant::now();
+                    let fade_out_and_drain = |last: [f32; 2],
+                                              bytes_buf: &mut [u8],
+                                              out_client: &wasapi::AudioRenderClient,
+                                              audio_client: &wasapi::AudioClient| {
+                        if last[0].abs() < 1e-4 && last[1].abs() < 1e-4 {
+                            return;
+                        }
+                        if let Ok(cur_pad) = audio_client.get_current_padding() {
+                            let cur_pad = cur_pad as usize;
+                            let avail = capacity.saturating_sub(cur_pad);
+                            let n = avail.min(240);
+                            if n >= 16 && cur_pad <= 240 {
+                                bytes_buf[..n * block_align].fill(0);
+                                for i in 0..n {
+                                    let t = (i + 1) as f32 / n as f32;
+                                    let w = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+                                    let base = i * block_align;
+                                    for c in 0..native_ch.min(2) {
+                                        encode_native_sample(
+                                            last[c] * w,
+                                            &mut bytes_buf
+                                                [base + c * native_bps..base + (c + 1) * native_bps],
+                                            native_bits,
+                                            native_type,
+                                        );
+                                    }
+                                }
+                                let _ = out_client.write_to_device(
+                                    n,
+                                    &bytes_buf[..n * block_align],
+                                    None,
+                                );
+                                std::thread::sleep(Duration::from_millis(6));
+                            }
+                        }
+                    };
                     while !stop.is_cancelled() {
                         if changed(true) {
+                            fade_out_and_drain(last_stereo, &mut bytes, &output, &client);
                             return Ok(());
                         }
                         match event.wait_for_event(50) {
@@ -961,11 +1117,11 @@ impl DeviceStream {
                             }
                             Err(_) => return Err(DeviceError),
                         }
-                        let padding = client.get_current_padding().map_err(|_| DeviceError)? as usize;
+                        let mut padding = client.get_current_padding().map_err(|_| DeviceError)? as usize;
                         if padding > capacity {
                             return Err(DeviceError);
                         }
-                        if padding == 0 {
+                        if padding == 0 && target_padding > period_frames {
                             let now = Instant::now();
                             while underrun_window
                                 .front()
@@ -974,7 +1130,32 @@ impl DeviceStream {
                                 underrun_window.pop_front();
                             }
                             underrun_window.push_back(now);
-                            if underrun_window.len() >= 3 {
+                            if late_write_us > 0 && underrun_window.len() >= 2 {
+                                underrun_window.clear();
+                                if recent_underrun_at
+                                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(20))
+                                {
+                                    adaptive_ceiling_us =
+                                        late_write_us.saturating_sub(400).max(period_us / 2);
+                                }
+                                recent_underrun_at = Some(now);
+                                last_underrun_at = now;
+                                late_write_us = late_write_us.saturating_sub(1_250);
+                                let target_padding_us = ((target_padding as u64 * 1_000_000)
+                                    / u64::from(native_rate.max(1))) as u32;
+                                stats(RenderStreamStats {
+                                    category_code: cat_code,
+                                    period_us,
+                                    min_period_us,
+                                    target_padding_us,
+                                    late_write_us,
+                                    sample_rate: native_rate,
+                                    resampling,
+                                    raw_enabled,
+                                    mmcss_active,
+                                    underruns: 1,
+                                });
+                            } else if late_write_us == 0 && underrun_window.len() >= 3 {
                                 underrun_window.clear();
                                 target_padding = (target_padding + period_frames).min(capacity);
                                 let target_padding_us = ((target_padding as u64 * 1_000_000)
@@ -982,7 +1163,9 @@ impl DeviceStream {
                                 stats(RenderStreamStats {
                                     category_code: cat_code,
                                     period_us,
+                                    min_period_us,
                                     target_padding_us,
+                                    late_write_us,
                                     sample_rate: native_rate,
                                     resampling,
                                     raw_enabled,
@@ -991,7 +1174,84 @@ impl DeviceStream {
                                 });
                             }
                         }
-                        let count = target_padding.saturating_sub(padding);
+                        if target_padding.saturating_sub(padding) == 0 {
+                            continue;
+                        }
+                        if late_write_us > 0 {
+                            if let Some(timer) = &late_timer {
+                                timer.wait_us_precise(late_write_us, 300);
+                            }
+                            if stop.is_cancelled() || changed(false) {
+                                fade_out_and_drain(last_stereo, &mut bytes, &output, &client);
+                                return Ok(());
+                            }
+                            let after_padding =
+                                client.get_current_padding().map_err(|_| DeviceError)? as usize;
+                            if after_padding > capacity {
+                                return Err(DeviceError);
+                            }
+                            let now = Instant::now();
+                            if after_padding == 0 && target_padding > period_frames {
+                                if recent_underrun_at
+                                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(20))
+                                {
+                                    adaptive_ceiling_us =
+                                        late_write_us.saturating_sub(400).max(period_us / 2);
+                                }
+                                recent_underrun_at = Some(now);
+                                last_underrun_at = now;
+                                late_write_us = late_write_us.saturating_sub(1_250);
+                                let target_padding_us = ((target_padding as u64 * 1_000_000)
+                                    / u64::from(native_rate.max(1))) as u32;
+                                stats(RenderStreamStats {
+                                    category_code: cat_code,
+                                    period_us,
+                                    min_period_us,
+                                    target_padding_us,
+                                    late_write_us,
+                                    sample_rate: native_rate,
+                                    resampling,
+                                    raw_enabled,
+                                    mmcss_active,
+                                    underruns: 1,
+                                });
+                            }
+                            padding = after_padding;
+                        }
+                        if late_timer.is_some() && padding > 0 {
+                            let now = Instant::now();
+                            if now.saturating_duration_since(last_underrun_at)
+                                >= Duration::from_secs(60)
+                            {
+                                adaptive_ceiling_us = max_late_write_us;
+                            }
+                            if late_write_us < adaptive_ceiling_us
+                                && now.saturating_duration_since(last_underrun_at)
+                                    >= Duration::from_secs(5)
+                                && now.saturating_duration_since(last_ramp_at)
+                                    >= Duration::from_secs(2)
+                            {
+                                late_write_us = (late_write_us + 250).min(adaptive_ceiling_us);
+                                last_ramp_at = now;
+                                let target_padding_us = ((target_padding as u64 * 1_000_000)
+                                    / u64::from(native_rate.max(1))) as u32;
+                                stats(RenderStreamStats {
+                                    category_code: cat_code,
+                                    period_us,
+                                    min_period_us,
+                                    target_padding_us,
+                                    late_write_us,
+                                    sample_rate: native_rate,
+                                    resampling,
+                                    raw_enabled,
+                                    mmcss_active,
+                                    underruns: 0,
+                                });
+                            }
+                        }
+                        let count = target_padding
+                            .saturating_sub(padding)
+                            .min(capacity.saturating_sub(padding));
                         if count == 0 {
                             continue;
                         }
@@ -1003,7 +1263,23 @@ impl DeviceStream {
                         .clamp(1, capacity);
                         samples[..need_48k * 2].fill(0.0);
                         render(&mut samples[..need_48k * 2]);
+                        if fade_in_pos < RENDER_FADE_IN_FRAMES {
+                            for frame in samples[..need_48k * 2].chunks_exact_mut(2) {
+                                if fade_in_pos >= RENDER_FADE_IN_FRAMES {
+                                    break;
+                                }
+                                let t = fade_in_pos as f32 / RENDER_FADE_IN_FRAMES as f32;
+                                let w = 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
+                                frame[0] *= w;
+                                frame[1] *= w;
+                                fade_in_pos += 1;
+                            }
+                        }
+                        if need_48k > 0 {
+                            last_stereo = [samples[(need_48k - 1) * 2], samples[(need_48k - 1) * 2 + 1]];
+                        }
                         if changed(false) {
+                            fade_out_and_drain(last_stereo, &mut bytes, &output, &client);
                             return Ok(());
                         }
                         let mut drained_resampled = 0usize;
@@ -1026,13 +1302,22 @@ impl DeviceStream {
                         bytes[..write_frames * block_align].fill(0);
                         for (i, frame) in write_src.chunks_exact(2).enumerate() {
                             let base = i * block_align;
-                            for c in 0..native_ch.min(2) {
+                            if native_ch == 1 {
                                 encode_native_sample(
-                                    frame[c],
-                                    &mut bytes[base + c * native_bps..base + (c + 1) * native_bps],
+                                    0.5 * (frame[0] + frame[1]),
+                                    &mut bytes[base..base + native_bps],
                                     native_bits,
                                     native_type,
                                 );
+                            } else {
+                                for c in 0..native_ch.min(2) {
+                                    encode_native_sample(
+                                        frame[c],
+                                        &mut bytes[base + c * native_bps..base + (c + 1) * native_bps],
+                                        native_bits,
+                                        native_type,
+                                    );
+                                }
                             }
                         }
                         if drained_resampled > 0 {
@@ -1047,7 +1332,8 @@ impl DeviceStream {
                             .map_err(|_| DeviceError)?;
                         played(
                             &samples[..need_48k * 2],
-                            (target_padding as u64 * 1000 / u64::from(native_rate.max(1))) as u32,
+                            ((target_padding as u64 * 1000 / u64::from(native_rate.max(1))) as u32)
+                                .saturating_sub(late_write_us / 1000),
                         );
                     }
                     Ok(())
