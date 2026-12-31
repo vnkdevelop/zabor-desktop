@@ -308,6 +308,28 @@ pub fn apply_event(data: &mut Bootstrap, event: &HubEvent) -> bool {
             user.current_channel_id = Some(channel.into());
             user.current_call_user_id = None;
             user.is_online = true;
+            if user.avatar_base64.is_none() {
+                let cached = std::iter::once(&data.user)
+                    .chain(data.friends.iter())
+                    .chain(data.requests.iter())
+                    .chain(data.channel_users.values().flatten())
+                    .chain(data.call_user.iter())
+                    .find(|existing| existing.id == user.id && existing.avatar_base64.is_some())
+                    .and_then(|existing| {
+                        let hash_matches = match (&user.avatar_hash, &existing.avatar_hash) {
+                            (None, _) => false,
+                            (Some(incoming), Some(cached)) => incoming == cached,
+                            (Some(_), None) => false,
+                        };
+                        hash_matches.then(|| (existing.avatar_base64.clone(), existing.avatar_hash.clone()))
+                    });
+                if let Some((avatar, hash)) = cached {
+                    user.avatar_base64 = avatar;
+                    if user.avatar_hash.is_none() {
+                        user.avatar_hash = hash;
+                    }
+                }
+            }
             visit_users(data, |existing, _| {
                 if existing.id == user.id {
                     *existing = user.clone();

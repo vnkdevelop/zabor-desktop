@@ -443,7 +443,7 @@ export class AccountClient {
     task = (async (): Promise<VoiceResult> => {
       try {
         if (leave) {
-          await leave;
+          await leave.catch(() => undefined);
            if (!this.active(epoch) || this.voiceTask !== task || revision !== this.voiceRevision || !this.isSessionReady()) return { kind: 'rejected', reason: 'network' };
         }
         const reply = await this.request(
@@ -1140,7 +1140,8 @@ export class AccountClient {
                else this.apply(this.data);
              }
              else if (this.pendingSnapshot) { this.pendingSnapshot = { data: apply(this.pendingSnapshot.data), sequence: envelope.sequence }; }
-           } else if (event.kind === 'disconnected') { this.disconnectSequence = envelope.sequence; this.notify(false); }
+           } else if (event.kind === 'connected') { this.notify(true); }
+           else if (event.kind === 'disconnected') { this.disconnectSequence = envelope.sequence; this.notify(false); }
            else if (event.kind === 'signed-out') {
              this.resumeRevision++;
              const wasReady = this.ready;

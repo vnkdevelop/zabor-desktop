@@ -230,7 +230,11 @@ mod tests {
         let in_rms = block_rms(&tone_1k[2400..]);
         cond.process_slice(&mut tone_1k);
         let out_rms = block_rms(&tone_1k[2400..]);
-        assert!(out_rms / in_rms > 2.2, "quiet voice should receive clean boost, got {:.2}x", out_rms / in_rms);
+        let tone_gain = out_rms / in_rms;
+        assert!(
+            (1.20..=1.45).contains(&tone_gain),
+            "quiet voice should receive gentle static +3 dB boost (cold-start crossover), got {tone_gain:.3}x"
+        );
         cond.reset();
         let mut loud_1k: Vec<f32> = (0..4800)
             .map(|i| 0.80 * (2.0 * PI * 1000.0 * i as f64 / 48_000.0).sin() as f32)
@@ -240,7 +244,7 @@ mod tests {
         let loud_out = block_rms(&loud_1k[2400..]);
         let loud_peak = loud_1k[2400..].iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
         assert!(loud_peak <= 0.995, "loud voice must not clip, got {loud_peak}");
-        assert!(loud_out / loud_in < 1.15, "loud mic must not be over-boosted, got {:.2}x", loud_out / loud_in);
+        assert!(loud_out / loud_in < 1.35, "loud mic must stay soft-limited, got {:.2}x", loud_out / loud_in);
         cond.reset();
         let mut first_click = vec![0.6_f32; 96];
         cond.process_slice(&mut first_click);
@@ -281,6 +285,445 @@ mod tests {
         }
         let room_out_db = 20.0 * block_rms(&room_tail).max(1e-6).log10();
         assert!(room_out_db < -54.0, "ULL noise floor must recover after initial silence, got {room_out_db:.2} dBFS");
+    }
+
+    #[test]
+    fn ull_conditioner_static_gain_never_pumps_or_drifts_across_pauses_and_loud_bursts() {
+        let make_room_noise = |len: usize| -> Vec<f32> {
+            let noise_amp = db_to_lin(-60.0) as f32;
+            let mut rng = 0x51F7_2341_u32;
+            (0..len)
+                .map(|_| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((rng >> 16) as f32 / 32768.0 - 1.0) * noise_amp * 1.732
+                })
+                .collect()
+        };
+        let make_tone = |amp: f32, len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| amp * (2.0 * PI * 1000.0 * i as f64 / 48_000.0).sin() as f32)
+                .collect()
+        };
+        let mut cond = UllConditioner::new(48_000.0);
+        let mut warmup = make_room_noise(9600);
+        cond.process_slice(&mut warmup);
+        let tone1_in = make_tone(0.10, 9600);
+        let mut tone1 = tone1_in.clone();
+        cond.process_slice(&mut tone1);
+        let g1 = block_rms(&tone1[4800..]) / block_rms(&tone1_in[4800..]);
+        let mut pause1 = vec![0.0_f32; 48_000 * 6];
+        cond.process_slice(&mut pause1);
+        let mut loud = make_tone(0.85, 48_000);
+        cond.process_slice(&mut loud);
+        let mut pause2 = vec![0.0_f32; 48_000 * 2];
+        cond.process_slice(&mut pause2);
+        let tone2_in = make_tone(0.10, 9600);
+        let mut tone2 = tone2_in.clone();
+        cond.process_slice(&mut tone2);
+        let g2 = block_rms(&tone2[4800..]) / block_rms(&tone2_in[4800..]);
+        let mut fresh = UllConditioner::new(48_000.0);
+        let mut fresh_warmup = make_room_noise(9600);
+        fresh.process_slice(&mut fresh_warmup);
+        let tone3_in = make_tone(0.10, 9600);
+        let mut tone3 = tone3_in.clone();
+        fresh.process_slice(&mut tone3);
+        let g3 = block_rms(&tone3[4800..]) / block_rms(&tone3_in[4800..]);
+        assert!((1.38..=1.45).contains(&g1), "expected static +3 dB gain, got {g1:.4}x");
+        assert!((g2 - g1).abs() < 0.01, "ULL gain drifted across pauses and loud burst: {g1:.4}x -> {g2:.4}x");
+        assert!((g3 - g1).abs() < 0.001, "ULL gain differed across sessions: {g1:.4}x vs {g3:.4}x");
+    }
+
+    #[test]
+    fn ull_conditioner_suppresses_noisy_mic_above_minus_44_db_without_boosting_silence() {
+        let mut cond = UllConditioner::new(48_000.0);
+        let noise_amp = db_to_lin(-34.0) as f32;
+        let mut rng = 0xA1B2_C3D4_u32;
+        let mut tail = Vec::new();
+        for b in 0..500 {
+            let mut blk = [0.0_f32; 96];
+            for s in &mut blk {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                *s = ((rng >> 16) as f32 / 32768.0 - 1.0) * noise_amp * 1.732;
+            }
+            cond.process_slice(&mut blk);
+            if b >= 420 {
+                tail.extend_from_slice(&blk);
+            }
+        }
+        let out_db = 20.0 * block_rms(&tail).max(1e-6).log10();
+        assert!(
+            out_db < -50.0,
+            "noisy -34 dBFS mic must be attenuated below -50 dBFS without silence boost, got {out_db:.2} dBFS"
+        );
+        assert!(cond.is_quiet(), "steady noisy mic idle floor must report quiet");
+    }
+
+    #[test]
+    fn ull_conditioner_notches_mains_hum_harmonics_before_hpf() {
+        let mut cond = UllConditioner::new(48_000.0);
+        let mut in_tail = Vec::new();
+        let mut out_tail = Vec::new();
+        for b in 0..350 {
+            let mut blk = [0.0_f32; 96];
+            for (i, s) in blk.iter_mut().enumerate() {
+                let t = (b * 96 + i) as f64 / 48_000.0;
+                *s = 0.06 * (2.0 * PI * 50.0 * t).sin() as f32
+                    + 0.05 * (2.0 * PI * 100.0 * t).sin() as f32
+                    + 0.04 * (2.0 * PI * 150.0 * t).sin() as f32
+                    + 0.03 * (2.0 * PI * 200.0 * t).sin() as f32;
+            }
+            if b >= 300 {
+                in_tail.extend_from_slice(&blk);
+            }
+            cond.process_slice(&mut blk);
+            if b >= 300 {
+                out_tail.extend_from_slice(&blk);
+            }
+        }
+        let atten_db = 20.0 * (block_rms(&out_tail) / block_rms(&in_tail)).log10();
+        assert!(
+            atten_db <= -18.0,
+            "ULL conditioner must attenuate 50/100/150/200 Hz hum >= 18 dB, got {atten_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn ull_conditioner_preserves_quiet_sibilants_over_background_hiss() {
+        let mut cond = UllConditioner::new(48_000.0);
+        let hiss_amp = db_to_lin(-52.0) as f32;
+        let rumble_amp = db_to_lin(-36.0) as f32;
+        let sib_amp = db_to_lin(-35.0) as f32;
+        let mut rng = 0x55AA_33CC_u32;
+        for b in 0..300 {
+            let mut blk = [0.0_f32; 96];
+            for (i, s) in blk.iter_mut().enumerate() {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let hiss = ((rng >> 16) as f32 / 32768.0 - 1.0) * hiss_amp * 1.732;
+                let t = (b * 96 + i) as f64 / 48_000.0;
+                let rumble = rumble_amp * (2.0 * PI * 130.0 * t).sin() as f32;
+                *s = hiss + rumble;
+            }
+            cond.process_slice(&mut blk);
+        }
+        let mut sib_in = Vec::new();
+        let mut sib_out = Vec::new();
+        for b in 300..360 {
+            let mut blk = [0.0_f32; 96];
+            for (i, s) in blk.iter_mut().enumerate() {
+                let t = (b * 96 + i) as f64 / 48_000.0;
+                let sib = sib_amp * 0.9 * (2.0 * PI * 5500.0 * t).sin() as f32
+                    + sib_amp * 0.7 * (2.0 * PI * 7200.0 * t).sin() as f32;
+                let rumble = rumble_amp * (2.0 * PI * 130.0 * t).sin() as f32;
+                *s = sib + rumble;
+                if b >= 325 {
+                    sib_in.push(sib);
+                }
+            }
+            cond.process_slice(&mut blk);
+            if b >= 325 {
+                sib_out.extend_from_slice(&blk);
+            }
+        }
+        let mut hp = crate::filters::Biquad::high_pass(48_000.0, 3500.0, core::f64::consts::FRAC_1_SQRT_2);
+        let mut lp = crate::filters::Biquad::low_pass(48_000.0, 300.0, core::f64::consts::FRAC_1_SQRT_2);
+        let mut sib_high = sib_out.clone();
+        let mut sib_low = sib_out;
+        hp.process_slice(&mut sib_high);
+        lp.process_slice(&mut sib_low);
+        let ratio = block_rms(&sib_high[96..]) / block_rms(&sib_in[96..]);
+        let rumble_out_db = 20.0 * block_rms(&sib_low[96..]).max(1e-6).log10();
+        assert!(
+            ratio >= 0.75,
+            "quiet sibilant must survive rumble/hiss floor without gating, got {ratio:.3}"
+        );
+        assert!(
+            rumble_out_db < -50.0,
+            "steady 130 Hz rumble must stay suppressed while sibilants pass, got {rumble_out_db:.2} dBFS"
+        );
+    }
+
+    #[test]
+    fn ull_conditioner_never_eats_sustained_quiet_speech() {
+        let mut cond = UllConditioner::new(48_000.0);
+        let noise_amp = db_to_lin(-52.0) as f32;
+        let speech_amp = db_to_lin(-30.0) as f32;
+        let mut rng = 0x1357_9BDF_u32;
+        for _ in 0..200 {
+            let mut blk = [0.0_f32; 96];
+            for s in &mut blk {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                *s = ((rng >> 16) as f32 / 32768.0 - 1.0) * noise_amp * 1.732;
+            }
+            cond.process_slice(&mut blk);
+        }
+        let mut in_tail = Vec::new();
+        let mut out_tail = Vec::new();
+        for b in 0..1000 {
+            let mut blk = [0.0_f32; 96];
+            for (i, s) in blk.iter_mut().enumerate() {
+                let t = (b * 96 + i) as f64 / 48_000.0;
+                let env = 0.65 + 0.35 * (2.0 * PI * 3.5 * t).sin();
+                let voice = speech_amp
+                    * env as f32
+                    * (0.7 * (2.0 * PI * 240.0 * t).sin() as f32
+                        + 0.6 * (2.0 * PI * 720.0 * t).sin() as f32
+                        + 0.3 * (2.0 * PI * 1440.0 * t).sin() as f32);
+                *s = voice;
+                if b >= 850 {
+                    in_tail.push(voice);
+                }
+            }
+            cond.process_slice(&mut blk);
+            if b >= 850 {
+                out_tail.extend_from_slice(&blk);
+            }
+        }
+        let ratio = block_rms(&out_tail) / block_rms(&in_tail);
+        assert!(
+            ratio >= 0.90,
+            "sustained 2s quiet speech must never be eaten by floor tracker, got {ratio:.3}"
+        );
+    }
+
+    #[test]
+    fn hq_pipeline_notches_mains_hum_harmonics_before_hpf() {
+        let mut pipe = crate::denoiser::CausalHqPipeline::new(
+            Box::new(crate::denoiser::NullDenoiser),
+            true,
+            false,
+            15.0,
+            None,
+        );
+        let mut in_harmonics = Vec::new();
+        let mut out_tail = Vec::new();
+        for b in 0..160 {
+            let mut inp = [0.0_f32; FRAME_LEN];
+            for (i, s) in inp.iter_mut().enumerate() {
+                let t = (b * FRAME_LEN + i) as f64 / 48_000.0;
+                let h50 = 0.08 * (2.0 * PI * 50.0 * t).sin() as f32;
+                let h_upper = 0.06 * (2.0 * PI * 100.0 * t).sin() as f32
+                    + 0.04 * (2.0 * PI * 150.0 * t).sin() as f32
+                    + 0.03 * (2.0 * PI * 200.0 * t).sin() as f32;
+                *s = h50 + h_upper;
+                if b >= 140 {
+                    in_harmonics.push(h_upper);
+                }
+            }
+            let mut out = [0.0_f32; FRAME_LEN];
+            let _ = pipe.process_frame(&inp, &mut out).unwrap();
+            if b >= 140 {
+                out_tail.extend_from_slice(&out);
+            }
+        }
+        let atten_db = 20.0 * (block_rms(&out_tail) / block_rms(&in_harmonics)).log10();
+        assert!(
+            atten_db <= -14.0,
+            "CausalHqPipeline must notch 100/150/200 Hz harmonics >= 14 dB, got {atten_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn makeup_agc_calibrates_quiet_mic_steadily_without_pumping_or_noise_boost() {
+        let mut agc = crate::expander::MakeupAgc::new(48_000.0);
+        let quiet_amp = (db_to_lin(-26.0) * 2.0_f64.sqrt()) as f32;
+        let mut out_tail = Vec::new();
+        for b in 0..260 {
+            let mut blk = [0.0_f32; FRAME_LEN];
+            for (i, s) in blk.iter_mut().enumerate() {
+                let t = (b * FRAME_LEN + i) as f64 / 48_000.0;
+                *s = quiet_amp * (2.0 * PI * 300.0 * t).sin() as f32;
+            }
+            agc.process_block(&mut blk, true);
+            if b >= 220 {
+                out_tail.extend_from_slice(&blk);
+            }
+        }
+        let out_db = 20.0 * block_rms(&out_tail).max(1e-6).log10();
+        assert!(
+            out_db >= -21.5 && out_db <= -19.0,
+            "quiet -26 dBFS mic should gently calibrate to ~-20.4 dBFS, got {out_db:.2} dBFS"
+        );
+        let calibrated_gain = agc.gain_db();
+        for _ in 0..600 {
+            let mut silence = [0.0_f32; FRAME_LEN];
+            agc.process_block(&mut silence, false);
+        }
+        assert!(
+            (agc.gain_db() - calibrated_gain).abs() < 1e-4,
+            "6s pause must keep calibrated gain rock-solid, before={calibrated_gain:.2} after={:.2}",
+            agc.gain_db()
+        );
+        let tail_amp = (db_to_lin(-34.0) * 2.0_f64.sqrt()) as f32;
+        for b in 0..100 {
+            let mut tail = [0.0_f32; FRAME_LEN];
+            for (i, s) in tail.iter_mut().enumerate() {
+                let t = (b * FRAME_LEN + i) as f64 / 48_000.0;
+                *s = tail_amp * (2.0 * PI * 300.0 * t).sin() as f32;
+            }
+            agc.process_block(&mut tail, true);
+        }
+        assert!(
+            (agc.gain_db() - calibrated_gain).abs() < 1e-4,
+            "quiet hangover tails inside speech_active must not inflate calibrated gain, before={calibrated_gain:.2} after={:.2}",
+            agc.gain_db()
+        );
+        for b in 0..40 {
+            let mut loud = [0.0_f32; FRAME_LEN];
+            for (i, s) in loud.iter_mut().enumerate() {
+                let t = (b * FRAME_LEN + i) as f64 / 48_000.0;
+                *s = 0.65 * (2.0 * PI * 440.0 * t).sin() as f32;
+            }
+            agc.process_block(&mut loud, true);
+        }
+        assert!(
+            (agc.gain_db() - calibrated_gain).abs() < 0.25,
+            "short loud burst must not yank calibrated gain down, before={calibrated_gain:.2} after={:.2}",
+            agc.gain_db()
+        );
+        agc.set_downstream_gain(2.0);
+        for b in 0..100 {
+            let mut blk = [0.0_f32; FRAME_LEN];
+            for (i, s) in blk.iter_mut().enumerate() {
+                let t = (b * FRAME_LEN + i) as f64 / 48_000.0;
+                *s = quiet_amp * (2.0 * PI * 300.0 * t).sin() as f32;
+            }
+            agc.process_block(&mut blk, true);
+        }
+        assert!(
+            agc.gain_db() <= 0.1,
+            "raising downstream input gain to 2.0 must cap MakeupAgc promptly even during speech, got {:.2} dB",
+            agc.gain_db()
+        );
+
+        let mut noisy_agc = crate::expander::MakeupAgc::new(48_000.0);
+        let floor_amp = (db_to_lin(-55.0) * 2.0_f64.sqrt()) as f32;
+        for b in 0..50 {
+            let mut blk = [0.0_f32; FRAME_LEN];
+            for (i, s) in blk.iter_mut().enumerate() {
+                let t = (b * FRAME_LEN + i) as f64 / 48_000.0;
+                *s = floor_amp * (2.0 * PI * 500.0 * t).sin() as f32;
+            }
+            noisy_agc.process_block(&mut blk, false);
+        }
+        for b in 0..260 {
+            let mut blk = [0.0_f32; FRAME_LEN];
+            for (i, s) in blk.iter_mut().enumerate() {
+                let t = (b * FRAME_LEN + i) as f64 / 48_000.0;
+                *s = quiet_amp * (2.0 * PI * 300.0 * t).sin() as f32;
+            }
+            noisy_agc.process_block(&mut blk, true);
+        }
+        assert!(
+            noisy_agc.gain_db() <= 3.1,
+            "noise floor at -55 dBFS must cap boost at +3 dB (<= -52 dBFS output floor), got {:.2} dB",
+            noisy_agc.gain_db()
+        );
+
+        let mut loud_agc = crate::expander::MakeupAgc::new(48_000.0);
+        let loud_amp = (db_to_lin(-14.0) * 2.0_f64.sqrt()) as f32;
+        for b in 0..200 {
+            let mut blk = [0.0_f32; FRAME_LEN];
+            for (i, s) in blk.iter_mut().enumerate() {
+                let t = (b * FRAME_LEN + i) as f64 / 48_000.0;
+                *s = loud_amp * (2.0 * PI * 300.0 * t).sin() as f32;
+            }
+            loud_agc.process_block(&mut blk, true);
+        }
+        assert!(
+            loud_agc.gain_db().abs() < 1e-4,
+            "loud -14 dBFS mic must remain untouched at 0 dB, got {:.2} dB",
+            loud_agc.gain_db()
+        );
+
+        let mut pipe = crate::denoiser::CausalHqPipeline::new(
+            Box::new(crate::denoiser::NullDenoiser),
+            false,
+            true,
+            15.0,
+            None,
+        );
+        for b in 0..220 {
+            let inp: [f32; FRAME_LEN] = core::array::from_fn(|i| {
+                let t = (b * FRAME_LEN + i) as f64 / 48_000.0;
+                quiet_amp * (2.0 * PI * 300.0 * t).sin() as f32
+            });
+            let mut out = [0.0_f32; FRAME_LEN];
+            let _ = pipe.process_frame(&inp, &mut out).unwrap();
+        }
+        let before_gap = pipe.agc_gain_db();
+        assert!(before_gap > 3.0, "pipeline should have calibrated quiet mic, got {before_gap:.2}");
+        pipe.reset_keep_calibration().unwrap();
+        assert_eq!(pipe.agc_gain_db(), before_gap);
+        pipe.reset().unwrap();
+        assert_eq!(pipe.agc_gain_db(), 0.0);
+    }
+
+    #[test]
+    fn makeup_agc_restores_saved_calibration_without_jump_or_drift() {
+        let mut agc = crate::expander::MakeupAgc::new(48_000.0);
+        assert!(!agc.is_calibrated());
+        agc.apply_saved_calibration(4.2);
+        assert!(agc.is_calibrated());
+        assert!((agc.gain_db() - 4.2).abs() < 1e-4);
+        let speech_amp = (db_to_lin(-24.0) * 2.0_f64.sqrt()) as f32;
+        let mut first_block = [0.0_f32; FRAME_LEN];
+        for (i, s) in first_block.iter_mut().enumerate() {
+            let t = i as f64 / 48_000.0;
+            *s = speech_amp * (2.0 * PI * 300.0 * t).sin() as f32;
+        }
+        let in_rms = block_rms(&first_block);
+        agc.process_block(&mut first_block, true);
+        let out_rms = block_rms(&first_block);
+        let first_gain_db = 20.0 * (out_rms / in_rms).log10();
+        assert!((first_gain_db - 4.2).abs() < 0.05, "expected immediate 4.2 dB on frame 1, got {first_gain_db:.3}");
+        for b in 1..200 {
+            let mut blk = [0.0_f32; FRAME_LEN];
+            for (i, s) in blk.iter_mut().enumerate() {
+                let t = (b * FRAME_LEN + i) as f64 / 48_000.0;
+                *s = speech_amp * (2.0 * PI * 300.0 * t).sin() as f32;
+            }
+            agc.process_block(&mut blk, true);
+        }
+        assert!((agc.gain_db() - 4.2).abs() < 0.05, "saved calibration drifted on matching speech: {:.3}", agc.gain_db());
+        agc.reset();
+        assert!(!agc.is_calibrated());
+        assert_eq!(agc.gain_db(), 0.0);
+    }
+
+    #[test]
+    fn soft_expander_holds_word_tails_during_brief_consonant_dip() {
+        let mut expander = SoftExpander::new(48_000.0);
+        let noise_amp = db_to_lin(-55.0) as f32;
+        for b in 0..80 {
+            let mut block = [0.0_f32; FRAME_LEN];
+            for (i, s) in block.iter_mut().enumerate() {
+                *s = ((b * FRAME_LEN + i) as f64 * 0.73).sin() as f32 * noise_amp;
+            }
+            expander.process_block(&mut block);
+        }
+        let vowel_amp = db_to_lin(-18.0) as f32;
+        for b in 0..10 {
+            let mut block = [0.0_f32; FRAME_LEN];
+            for (i, s) in block.iter_mut().enumerate() {
+                *s = (2.0 * PI * 250.0 * (b * FRAME_LEN + i) as f64 / 48_000.0).sin() as f32 * vowel_amp;
+            }
+            expander.process_block(&mut block);
+        }
+        let dip_amp = db_to_lin(-52.0) as f32;
+        let mut dip_in = [0.0_f32; FRAME_LEN];
+        for (i, s) in dip_in.iter_mut().enumerate() {
+            *s = (2.0 * PI * 6000.0 * i as f64 / 48_000.0).sin() as f32 * dip_amp;
+        }
+        let mut preserved = 0.0;
+        for _ in 0..5 {
+            let mut blk = dip_in;
+            expander.process_block(&mut blk);
+            preserved = block_rms(&blk) / block_rms(&dip_in);
+        }
+        assert!(
+            preserved >= 0.85,
+            "50ms dip right after speech must stay open via hold timer, got {preserved:.3}"
+        );
     }
 
     #[test]

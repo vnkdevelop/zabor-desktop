@@ -181,7 +181,7 @@ impl AudioSettings {
             speech_analyzer: self.speech_analyzer
                 && (!self.noise_suppression || self.mic_threshold_mode == ThresholdMode::Auto),
             echo_cancellation: self.echo_cancellation,
-            auto_gain: self.noise_suppression,
+            auto_gain: self.noise_suppression || self.speech_analyzer,
             manual_threshold_db: (self.mic_threshold_mode == ThresholdMode::Manual)
                 .then_some(self.manual_threshold_value),
         })

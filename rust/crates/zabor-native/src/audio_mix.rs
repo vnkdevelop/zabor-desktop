@@ -805,6 +805,8 @@ struct RenderUllLane {
     lpc: LpcExtrapolator,
     was_plc: bool,
     dtx_paused: bool,
+    last_voice_epoch: u16,
+    last_voice_seq: Option<u16>,
     fade_in_pos: usize,
     seen_playback_epoch: u64,
     last_rx_at: Option<Instant>,
@@ -948,6 +950,8 @@ impl AudioMixer {
             lpc: LpcExtrapolator::new(),
             was_plc: false,
             dtx_paused: false,
+            last_voice_epoch: 0,
+            last_voice_seq: None,
             fade_in_pos: 0,
             seen_playback_epoch: self.controls.playback_epoch.load(Ordering::Acquire),
             last_rx_at: None,
@@ -1138,6 +1142,8 @@ impl AudioMixer {
                     ull.lpc.reset();
                     ull.was_plc = false;
                     ull.dtx_paused = false;
+                    ull.last_voice_epoch = 0;
+                    ull.last_voice_seq = None;
                     ull.fade_in_pos = 0;
                     ull.last_rx_at = None;
                 }
@@ -1146,10 +1152,29 @@ impl AudioMixer {
                 let mut got_packet = false;
                 while let Ok(pkt) = ull.consumer.pop() {
                     if pkt.header.dtx_silence {
-                        ull.dtx_paused = true;
+                        let stale = ull.last_voice_seq.is_some_and(|last_seq| {
+                            (ull.last_voice_epoch != 0
+                                && pkt.header.capture_epoch != ull.last_voice_epoch)
+                                || (pkt.header.seq.wrapping_sub(last_seq.wrapping_add(1)) as i16)
+                                    < 0
+                        });
+                        if !stale {
+                            ull.dtx_paused = true;
+                        }
                         continue;
                     }
                     ull.dtx_paused = false;
+                    if ull.last_voice_epoch != pkt.header.capture_epoch {
+                        ull.last_voice_epoch = pkt.header.capture_epoch;
+                        ull.last_voice_seq = Some(pkt.header.seq);
+                    } else {
+                        let newer = ull.last_voice_seq.is_none_or(|prev| {
+                            (pkt.header.seq.wrapping_sub(prev) as i16) >= 0
+                        });
+                        if newer {
+                            ull.last_voice_seq = Some(pkt.header.seq);
+                        }
+                    }
                     let frame_len = pkt.header.cadence.samples_48k().min(480);
                     let decode_started = Instant::now();
                     let decoded_len = match pkt.header.codec {
@@ -1223,6 +1248,8 @@ impl AudioMixer {
                     ull.jitter.reset();
                     ull.lpc.reset();
                     ull.was_plc = false;
+                    ull.last_voice_epoch = 0;
+                    ull.last_voice_seq = None;
                     ull.fade_in_pos = 0;
                     ull.last_rx_at = None;
                     continue;
@@ -1237,6 +1264,8 @@ impl AudioMixer {
                     ull.lpc.reset();
                     ull.was_plc = false;
                     ull.dtx_paused = false;
+                    ull.last_voice_epoch = 0;
+                    ull.last_voice_seq = None;
                     ull.fade_in_pos = 0;
                     continue;
                 }
@@ -1246,6 +1275,8 @@ impl AudioMixer {
                     ull.lpc.reset();
                     ull.was_plc = false;
                     ull.dtx_paused = false;
+                    ull.last_voice_epoch = 0;
+                    ull.last_voice_seq = None;
                     ull.fade_in_pos = 0;
                     continue;
                 }
@@ -1289,6 +1320,8 @@ impl AudioMixer {
                                 ull.jitter.reset();
                                 ull.lpc.reset();
                                 ull.was_plc = false;
+                                ull.last_voice_epoch = 0;
+                                ull.last_voice_seq = None;
                                 ull.fade_in_pos = 0;
                                 ull.last_rx_at = None;
                                 break;
@@ -1623,5 +1656,72 @@ mod tests {
         mixer.render_pcm(&mut out);
         assert_eq!(controls.diagnostics_ull_rx_packets.load(Ordering::Acquire), 8);
         assert_eq!(controls.diagnostics_ull_rx_plc_frames.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn reordered_stale_dtx_pause_does_not_wipe_new_speech() {
+        let controls = Arc::new(AudioControls::new(AudioSettings::default()));
+        let mixer = AudioMixer::new(controls.clone());
+        let (mut eng, _ev) = crate::media::MediaEngine::new_data_only("local".into());
+        eng.authorize_peers(vec!["peer".into()]);
+        let lifetime = crate::media::PeerLifetime::test_alive();
+        let peer_loss = Arc::new(AtomicU8::new(0));
+        let local_loss = Arc::new(AtomicU8::new(0));
+        let handle = mixer
+            .add_ull_rx_lane("ull:peer".into(), "peer", lifetime, peer_loss, local_loss)
+            .unwrap();
+
+        let mut enc = AdpcmEncoder::new();
+        let mut buf = [0u8; 64];
+        for seq in 0..6u16 {
+            let pcm: Vec<f32> = (0..96)
+                .map(|i| {
+                    let t = (usize::from(seq) * 96 + i) as f32 / 48_000.0;
+                    0.35 * (std::f32::consts::TAU * 220.0 * t).sin()
+                })
+                .collect();
+            let len = enc.encode_block(&pcm, &mut buf).unwrap();
+            handle.push_packet(
+                UltraVoiceHeader {
+                    version: ULTRA_VOICE_VERSION,
+                    cadence: FrameCadence::Ms2,
+                    dtx_silence: false,
+                    codec: UllCodec::Adpcm,
+                    has_redundant_prev: false,
+                    cap_adpcm: true,
+                    seq,
+                    capture_epoch: 1,
+                    timestamp_samples: u32::from(seq) * 96,
+                    rx_loss_pct: 0,
+                },
+                &buf[..len],
+                u64::from(seq) * 2_000,
+            );
+        }
+        handle.push_dtx(UltraVoiceHeader {
+            version: ULTRA_VOICE_VERSION,
+            cadence: FrameCadence::Ms2,
+            dtx_silence: true,
+            codec: UllCodec::Adpcm,
+            has_redundant_prev: false,
+            cap_adpcm: true,
+            seq: 2,
+            capture_epoch: 1,
+            timestamp_samples: 2 * 96,
+            rx_loss_pct: 0,
+        });
+
+        let mut out = [0.0_f32; 480 * 2];
+        mixer.render_pcm(&mut out);
+        let energy: f32 = out.iter().map(|s| s * s).sum();
+        assert!(energy > 1e-3, "first render must play speech, energy={energy}");
+        let mut out2 = [0.0_f32; 480 * 2];
+        mixer.render_pcm(&mut out2);
+        let mut out3 = [0.0_f32; 480 * 2];
+        mixer.render_pcm(&mut out3);
+        assert!(
+            controls.diagnostics_ull_rx_active.load(Ordering::Acquire),
+            "stale reordered DTX must not deactivate ULL RX lane"
+        );
     }
 }

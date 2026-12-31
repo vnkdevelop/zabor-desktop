@@ -381,11 +381,12 @@ impl AuthClient {
             );
             AuthError::Network
         })?;
-        let _ = self
-            .hub
-            .invoke("EnableCallResume", vec![], Duration::from_secs(3))
-            .await;
-        let bootstrap = self.load(user).await?;
+        let (bootstrap, _) = tokio::join!(
+            self.load(user),
+            self.hub
+                .invoke("EnableCallResume", vec![], Duration::from_secs(3))
+        );
+        let bootstrap = bootstrap?;
         crate::flight_recorder::global().record(
             crate::flight_recorder::DiagnosticEventKind::Auth,
             "login_ok",
@@ -452,7 +453,9 @@ impl AuthClient {
     }
 
     pub async fn load(&self, user: User) -> Result<Bootstrap, AuthError> {
-        let mut data = self.load_roster(user).await?;
+        if user.id.is_empty() {
+            return Err(AuthError::Network);
+        }
         let duration = Duration::from_secs(20);
         let tz_offset = local_timezone_offset_minutes();
         let tz_future = async {
@@ -479,13 +482,15 @@ impl AuthClient {
                 self.hub.invoke("GetJokeOfTheDay", vec![], duration).await
             }
         };
-        let (settings, joke, ice, _) = tokio::join!(
+        let (roster, settings, joke, ice, _) = tokio::join!(
+            self.load_roster(user),
             self.hub.invoke("GetAudioSettings", vec![], duration),
             joke_future,
             self.hub
                 .invoke("GetIceServers", vec![], Duration::from_secs(5)),
             tz_future
         );
+        let mut data = roster?;
         if !self.hub.is_connected()
             || matches!(settings, Err(HubError::Closed | HubError::Network))
             || matches!(joke, Err(HubError::Closed | HubError::Network))

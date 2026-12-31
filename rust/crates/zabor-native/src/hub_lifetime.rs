@@ -82,7 +82,7 @@ impl HubLifetime {
                 biased;
                 _ = cancellation.cancelled() => Err(HubError::Closed),
                 result = tokio::time::timeout(
-                    Duration::from_secs(35),
+                    Duration::from_secs(18),
                     HubConnection::connect_inner(
                         &endpoint,
                         attestation.as_ref().map(|value| value.as_str()),

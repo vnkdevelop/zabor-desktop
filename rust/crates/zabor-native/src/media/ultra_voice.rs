@@ -308,7 +308,7 @@ enum DcTxMsg {
     Bytes(Vec<u8>),
 }
 
-const DC_TX_QUEUE_CAP: usize = 12;
+const DC_TX_QUEUE_CAP: usize = 32;
 
 pub(crate) struct UllTxPeerHandle {
     pub lifetime: PeerLifetime,
@@ -478,7 +478,7 @@ impl UllTxPeerHandle {
             };
         };
         let local_loss = self.local_rx_loss_pct.load(Ordering::Acquire);
-        let attach_prev = if codec == UllCodec::Adpcm && (loss > 0 || local_loss > 0) {
+        let attach_prev = if codec == UllCodec::Adpcm {
             prev_redundant_payload
         } else {
             None

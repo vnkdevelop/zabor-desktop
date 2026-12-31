@@ -219,10 +219,23 @@ impl Drop for Inner {
 pub struct HubConnection(Arc<Inner>);
 
 impl HubConnection {
+    #[cfg(test)]
+    pub(crate) fn test_connected() -> (Self, Box<dyn std::any::Any + Send>) {
+        let (requests, receiver) = mpsc::channel(8);
+        (
+            Self(Arc::new(Inner {
+                requests,
+                stop: CancellationToken::new(),
+            })),
+            Box::new(receiver),
+        )
+    }
+
     fn negotiation_client() -> Result<reqwest::Client, HubError> {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(8))
             .build()
             .map_err(|_| HubError::Network)
     }
@@ -232,7 +245,7 @@ impl HubConnection {
         attestation: Option<&str>,
     ) -> Result<(Self, HubEvents), HubError> {
         timeout(
-            Duration::from_secs(35),
+            Duration::from_secs(18),
             Self::connect_inner(endpoint, attestation, None),
         )
         .await
@@ -360,17 +373,27 @@ impl HubConnection {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_RECORD_BYTES + 1))
             .max_frame_size(Some(MAX_RECORD_BYTES + 1));
-        let (mut socket, _) =
-            tokio_tungstenite::connect_async_with_config(request, Some(config), true)
-                .await
-                .map_err(|_| {
-                    crate::flight_recorder::global().record(
-                        crate::flight_recorder::DiagnosticEventKind::Hub,
-                        "ws_connect_err",
-                        "connect_async_failed",
-                    );
-                    HubError::Network
-                })?;
+        let (mut socket, _) = timeout(
+            Duration::from_secs(8),
+            tokio_tungstenite::connect_async_with_config(request, Some(config), true),
+        )
+        .await
+        .map_err(|_| {
+            crate::flight_recorder::global().record(
+                crate::flight_recorder::DiagnosticEventKind::Hub,
+                "ws_connect_err",
+                "connect_async_timeout",
+            );
+            HubError::Timeout
+        })?
+        .map_err(|_| {
+            crate::flight_recorder::global().record(
+                crate::flight_recorder::DiagnosticEventKind::Hub,
+                "ws_connect_err",
+                "connect_async_failed",
+            );
+            HubError::Network
+        })?;
         socket
             .send(Message::text("{\"protocol\":\"json\",\"version\":1}\u{1e}"))
             .await
@@ -602,7 +625,7 @@ impl HubConnection {
                                 let _ = request.reply.send(Err(HubError::Timeout));
                             }
                         }
-                        if now.duration_since(last_receive) > Duration::from_secs(12) {
+                        if now.duration_since(last_receive) > Duration::from_secs(16) {
                             crate::flight_recorder::global().record(
                                 crate::flight_recorder::DiagnosticEventKind::Hub,
                                 "idle_timeout",

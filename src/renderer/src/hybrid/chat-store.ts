@@ -4,6 +4,7 @@ import { useAppStore } from '../store/useAppStore';
 import type { ChatFileProgress, ChatView } from './chat-client';
 import { nativeChatClient } from './chatPeer';
 import { deniedAsync } from './prototype';
+import { clearAllCachedPreviews } from '../components/Chat/previewCache';
 
 export type { ChatRoute } from '../store/useChatStore';
 const empty = () => ({ selectedFriendId: null, messages: {}, loaded: {}, connections: {}, routes: {}, keyStates: {}, unread: {} });
@@ -21,7 +22,7 @@ export const useChatStore: typeof OriginalStore = create<ReturnType<typeof Origi
   setConnection: (peer, connected) => set(state => ({ connections: { ...state.connections, [peer]: connected } })),
   setRoute: (peer, route) => set(state => ({ routes: { ...state.routes, [peer]: route } })),
   cleanup: deniedAsync,
-  reset: () => set(empty()),
+  reset: () => { clearAllCachedPreviews(); set(empty()); },
 }));
 
 export function presentNativeChat(view: ChatView): void {

@@ -111,6 +111,55 @@ function Toast({ open, children }: { open: boolean; children: React.ReactNode })
   );
 }
 
+function LoadingOverlay({ open, children }: { open: boolean; children: React.ReactNode }) {
+  const lastChildrenRef = useRef(children);
+  if (open) lastChildrenRef.current = children;
+  const exitTokenRef = useRef(0);
+  useEffect(() => () => { exitTokenRef.current++; }, []);
+  const { mounted, ref } = usePresence(open, {
+    onEnter: (el) => {
+      exitTokenRef.current++;
+      const brand = el.querySelector<HTMLElement>('[data-loading-brand]');
+      utils.remove(el);
+      utils.set(el, { opacity: 1 });
+      if (brand) {
+        utils.remove(brand);
+        utils.set(brand, { opacity: 1, scale: 1 });
+      }
+    },
+    onExit: (el) => {
+      const token = ++exitTokenRef.current;
+      const brand = el.querySelector<HTMLElement>('[data-loading-brand]');
+      if (prefersReducedMotion()) {
+        utils.set(el, { opacity: 0 });
+        return;
+      }
+      return new Promise<void>((resolve) => {
+        requestAnimationFrame(() => {
+          if (exitTokenRef.current !== token || !el.isConnected) {
+            resolve();
+            return;
+          }
+          void Promise.all([
+            play(el, { opacity: [1, 0], duration: 180, ease: EASE }),
+            brand ? play(brand, { opacity: [1, 0], scale: [1, 0.98], duration: 150, ease: EASE }) : Promise.resolve(),
+          ]).then(() => resolve());
+        });
+      });
+    },
+  });
+  if (!mounted) return null;
+  return (
+    <div
+      ref={ref}
+      className={`fixed inset-0 z-[100000] flex flex-col bg-appBg select-none ${open ? '' : 'pointer-events-none'}`}
+      style={{ opacity: 1, willChange: 'opacity' }}
+    >
+      {open ? children : lastChildrenRef.current}
+    </div>
+  );
+}
+
 const VoiceUserCard = memo(({ user, cardSize, isIdle, t, handleContextMenu, webrtcConnections, currentUserId }: {
   user: User;
   cardSize: any;
@@ -551,22 +600,13 @@ export default function App() {
   const [audioDevices, setAudioDevices] = useState<{ inputs: MediaDeviceInfo[], outputs: MediaDeviceInfo[] }>({ inputs: [], outputs: [] });
   const [selectedInput, setSelectedInput] = useState('default');
   const [selectedOutput, setSelectedOutput] = useState('default');
-  const [noiseSuppression, setNoiseSuppression] = useState(() => {
-    if (webrtc.isUltraLowLatency()) return false;
-    return webrtc.isNoiseSuppressionEnabled();
-  });
+  const [noiseSuppression, setNoiseSuppression] = useState(() => webrtc.isNoiseSuppressionEnabled());
   const [micThresholdMode, setMicThresholdMode] = useState<'auto' | 'manual'>('auto');
   const [manualThresholdValue, setManualThresholdValue] = useState(-42);
   const [smartNoiseModel, setSmartNoiseModel] = useState<SmartNoiseModel>(() => webrtc.getSmartNoiseModel());
   const [suppressionStrength, setSuppressionStrength] = useState(() => webrtc.getSuppressionStrength());
-  const [speechAnalyzerEnabled, setSpeechAnalyzerEnabled] = useState(() => {
-    if (webrtc.isUltraLowLatency()) return false;
-    return webrtc.isSpeechAnalyzerEnabled();
-  });
-  const [echoCancellationEnabled, setEchoCancellationEnabled] = useState(() => {
-    if (webrtc.isUltraLowLatency()) return false;
-    return webrtc.isEchoCancellationEnabled();
-  });
+  const [speechAnalyzerEnabled, setSpeechAnalyzerEnabled] = useState(() => webrtc.isSpeechAnalyzerEnabled());
+  const [echoCancellationEnabled, setEchoCancellationEnabled] = useState(() => webrtc.isEchoCancellationEnabled());
   const [ultraLowLatency, setUltraLowLatency] = useState(() => webrtc.isUltraLowLatency());
   const [isSwitchingChannel, setIsSwitchingChannel] = useState(false);
   const [autoLaunch, setAutoLaunch] = useState(false);
@@ -613,7 +653,7 @@ export default function App() {
   const [deleteAccountError, setDeleteAccountError] = useState('');
   const [isDeletingAccount, setIsDeletingAccount] = useState(false);
   const [micTestPanelHeight, setMicTestPanelHeight] = useState(0);
-  const micTestPanelOpen = noiseSuppression && settingsTab === 'audio';
+  const micTestPanelOpen = !ultraLowLatency && noiseSuppression && settingsTab === 'audio';
   const micTestPanelReserve = micTestPanelOpen && micTestPanelHeight > 0 ? micTestPanelHeight + MIC_TEST_PANEL_GAP_PX : 0;
   const [isCalibrating, setIsCalibrating] = useState(false);
   const [calibrationCountdown, setCalibrationCountdown] = useState(10);
@@ -955,10 +995,10 @@ export default function App() {
     setSelectedInput('default');
     setSelectedOutput('default');
     setNoiseSuppression(true);
-    setEchoCancellationEnabled(true);
+    setEchoCancellationEnabled(false);
     setSpeechAnalyzerEnabled(false);
     webrtc.setNoiseSuppression(true);
-    webrtc.setEchoCancellationEnabled(true);
+    webrtc.setEchoCancellationEnabled(false);
     webrtc.setSpeechAnalyzerEnabled(false);
     setSmartNoiseModel('rnnoise');
     webrtc.setSmartNoiseModel('rnnoise');
@@ -995,7 +1035,7 @@ export default function App() {
       openAtLogin: settingsRef.current.openAtLogin, minimizeToTray: settingsRef.current.minimizeToTray,
       micThresholdMode: 'auto', manualThresholdValue: -42,
       smartNoiseModel: 'rnnoise', speechAnalyzer: false,
-      echoCancellation: true, suppressionStrength: 15,
+      echoCancellation: false, suppressionStrength: 15,
       ultraLowLatency: false
     };
     lastSyncedSettingsRef.current = serializeAudioSettings(settingsRef.current);
@@ -1048,40 +1088,20 @@ export default function App() {
     let effectiveEchoCancellation = settingsRef.current.echoCancellation;
     let effectiveSpeechAnalyzer = settingsRef.current.speechAnalyzer;
 
-    if (effectiveUltraLow) {
-      effectiveNoiseSuppression = false;
-      effectiveEchoCancellation = false;
-      effectiveSpeechAnalyzer = false;
-      setNoiseSuppression(false);
-      webrtc.setNoiseSuppression(false);
-      setEchoCancellationEnabled(false);
-      webrtc.setEchoCancellationEnabled(false);
-      setSpeechAnalyzerEnabled(false);
-      webrtc.setSpeechAnalyzerEnabled(false);
-      try {
-        const raw = localStorage.getItem('zabor_pre_ultra_low_settings');
-        const prev = raw ? JSON.parse(raw) : {};
-        if (s.noiseSuppression === true) prev.noiseSuppression = true;
-        if (s.echoCancellation === true) prev.echoCancellation = true;
-        if (s.speechAnalyzer === true) prev.speechAnalyzer = true;
-        localStorage.setItem('zabor_pre_ultra_low_settings', JSON.stringify(prev));
-      } catch { }
-    } else {
-      if (s.noiseSuppression !== undefined) {
-        effectiveNoiseSuppression = s.noiseSuppression;
-        setNoiseSuppression(s.noiseSuppression);
-        webrtc.setNoiseSuppression(s.noiseSuppression);
-      }
-      if (s.echoCancellation !== undefined) {
-        effectiveEchoCancellation = s.echoCancellation;
-        setEchoCancellationEnabled(s.echoCancellation);
-        webrtc.setEchoCancellationEnabled(s.echoCancellation);
-      }
-      if (s.speechAnalyzer !== undefined) {
-        effectiveSpeechAnalyzer = s.speechAnalyzer;
-        setSpeechAnalyzerEnabled(s.speechAnalyzer);
-        webrtc.setSpeechAnalyzerEnabled(s.speechAnalyzer);
-      }
+    if (s.noiseSuppression !== undefined) {
+      effectiveNoiseSuppression = s.noiseSuppression;
+      setNoiseSuppression(s.noiseSuppression);
+      webrtc.setNoiseSuppression(s.noiseSuppression);
+    }
+    if (s.echoCancellation !== undefined) {
+      effectiveEchoCancellation = s.echoCancellation;
+      setEchoCancellationEnabled(s.echoCancellation);
+      webrtc.setEchoCancellationEnabled(s.echoCancellation);
+    }
+    if (s.speechAnalyzer !== undefined) {
+      effectiveSpeechAnalyzer = s.speechAnalyzer;
+      setSpeechAnalyzerEnabled(s.speechAnalyzer);
+      webrtc.setSpeechAnalyzerEnabled(s.speechAnalyzer);
     }
 
     if (s.smartNoiseModel && (s.smartNoiseModel === 'deepfilter' || s.smartNoiseModel === 'rnnoise')) {
@@ -2268,53 +2288,12 @@ export default function App() {
 
   const handleUltraLowLatencyToggle = useCallback((enabled: boolean) => {
     setUltraLowLatency(enabled);
-    if (enabled) {
-      const prevSettings = {
-        noiseSuppression,
-        echoCancellation: echoCancellationEnabled,
-        speechAnalyzer: speechAnalyzerEnabled
-      };
-      try {
-        localStorage.setItem('zabor_pre_ultra_low_settings', JSON.stringify(prevSettings));
-      } catch { }
-      settingsRef.current = {
-        ...settingsRef.current,
-        ultraLowLatency: true,
-        noiseSuppression: false,
-        echoCancellation: false,
-        speechAnalyzer: false
-      };
-      setNoiseSuppression(false);
-      webrtc.setNoiseSuppression(false);
-      setEchoCancellationEnabled(false);
-      webrtc.setEchoCancellationEnabled(false);
-      setSpeechAnalyzerEnabled(false);
-      webrtc.setSpeechAnalyzerEnabled(false);
-    } else {
-      let restored = { noiseSuppression: true, echoCancellation: true, speechAnalyzer: false };
-      try {
-        const raw = localStorage.getItem('zabor_pre_ultra_low_settings');
-        if (raw) restored = { ...restored, ...JSON.parse(raw) };
-      } catch { }
-      try {
-        localStorage.removeItem('zabor_pre_ultra_low_settings');
-      } catch { }
-      settingsRef.current = {
-        ...settingsRef.current,
-        ultraLowLatency: false,
-        noiseSuppression: restored.noiseSuppression,
-        echoCancellation: restored.echoCancellation,
-        speechAnalyzer: restored.speechAnalyzer
-      };
-      setNoiseSuppression(restored.noiseSuppression);
-      webrtc.setNoiseSuppression(restored.noiseSuppression);
-      setEchoCancellationEnabled(restored.echoCancellation);
-      webrtc.setEchoCancellationEnabled(restored.echoCancellation);
-      setSpeechAnalyzerEnabled(restored.speechAnalyzer);
-      webrtc.setSpeechAnalyzerEnabled(restored.speechAnalyzer);
-    }
+    settingsRef.current = {
+      ...settingsRef.current,
+      ultraLowLatency: enabled
+    };
     webrtc.setUltraLowLatency(enabled);
-  }, [noiseSuppression, echoCancellationEnabled, speechAnalyzerEnabled]);
+  }, []);
 
   const closeChangePasswordModal = useCallback(() => {
     setNewPassword('');
@@ -3056,46 +3035,74 @@ export default function App() {
             </button>
           </div>
 
-          <div
-            className="w-[200px] h-[200px] rounded-full overflow-hidden relative cursor-move bg-black shrink-0"
-            style={{
-              WebkitMaskImage: 'radial-gradient(circle closest-side at 50% 50%, #000 calc(100% - 1px), transparent 100%)',
-              maskImage: 'radial-gradient(circle closest-side at 50% 50%, #000 calc(100% - 1px), transparent 100%)',
-              WebkitBackfaceVisibility: 'hidden',
-              WebkitTransform: 'translate3d(0, 0, 0)',
-            }}
-            onMouseDown={e => {
-              setIsDragging(true);
-              setDragStart({ x: e.clientX - cropPos.x, y: e.clientY - cropPos.y });
-            }}
-            onMouseMove={e => {
-              if (isDragging) {
-                setCropPos({ x: e.clientX - dragStart.x, y: e.clientY - dragStart.y });
-              }
-            }}
-            onMouseUp={() => setIsDragging(false)}
-            onMouseLeave={() => setIsDragging(false)}
-            onWheel={e => setCropScale(s => Math.max(0.5, Math.min(5, s + (e.deltaY > 0 ? -0.1 : 0.1))))}
-          >
-            <img
-              ref={imgRef}
-              src={cropImageSrc}
-              draggable={false}
+          <div className="relative w-[200px] h-[200px] rounded-full shrink-0">
+            <div
+              className="w-full h-full rounded-full overflow-hidden relative cursor-move bg-black"
               style={{
-                position: 'absolute',
-                left: '50%',
-                top: '50%',
-                transform: `translate(calc(-50% + ${cropPos.x}px), calc(-50% + ${cropPos.y}px)) scale(${cropScale})`,
-                maxWidth: '100%',
-                maxHeight: '100%',
-                objectFit: 'contain'
+                WebkitMaskImage: 'radial-gradient(circle closest-side at 50% 50%, #000 calc(100% - 1px), transparent 100%)',
+                maskImage: 'radial-gradient(circle closest-side at 50% 50%, #000 calc(100% - 1px), transparent 100%)',
+                WebkitBackfaceVisibility: 'hidden',
+                WebkitTransform: 'translate3d(0, 0, 0)',
               }}
-            />
+              onMouseDown={e => {
+                setIsDragging(true);
+                setDragStart({ x: e.clientX - cropPos.x, y: e.clientY - cropPos.y });
+              }}
+              onMouseMove={e => {
+                if (isDragging) {
+                  setCropPos({ x: e.clientX - dragStart.x, y: e.clientY - dragStart.y });
+                }
+              }}
+              onMouseUp={() => setIsDragging(false)}
+              onMouseLeave={() => setIsDragging(false)}
+              onWheel={e => setCropScale(s => Math.max(0.5, Math.min(3, Math.round((s + (e.deltaY > 0 ? -0.1 : 0.1)) * 100) / 100)))}
+            >
+              <img
+                ref={imgRef}
+                src={cropImageSrc}
+                draggable={false}
+                style={{
+                  position: 'absolute',
+                  left: '50%',
+                  top: '50%',
+                  transform: `translate(calc(-50% + ${cropPos.x}px), calc(-50% + ${cropPos.y}px)) scale(${cropScale})`,
+                  maxWidth: '100%',
+                  maxHeight: '100%',
+                  objectFit: 'contain'
+                }}
+              />
+            </div>
+            <div className="absolute inset-0 rounded-full border border-white/[0.14] pointer-events-none" />
           </div>
 
-          <Md3Slider min={0.5} max={3} step={0.05} value={cropScale} onChange={setCropScale} className="mt-6" />
+          <p className="mt-3 text-xs text-textMuted text-center select-none">{t('auth.cropHint')}</p>
 
-          <div className="flex gap-4 mt-6 w-full">
+          <Md3Slider
+            min={50}
+            max={300}
+            step={5}
+            value={Math.round(cropScale * 100)}
+            label={t('auth.cropZoom')}
+            showPercentage
+            onChange={v => setCropScale(v / 100)}
+            className="mt-5 w-full"
+          />
+
+          <div className="w-full flex justify-end mt-1">
+            <button
+              type="button"
+              onClick={() => {
+                setCropScale(1);
+                setCropPos({ x: 0, y: 0 });
+              }}
+              disabled={cropScale === 1 && cropPos.x === 0 && cropPos.y === 0}
+              className="text-xs font-medium text-textMuted hover:text-white disabled:opacity-30 disabled:pointer-events-none transition-colors"
+            >
+              {t('auth.cropReset')}
+            </button>
+          </div>
+
+          <div className="flex gap-4 mt-5 w-full">
             <button
               onClick={() => {
                 setShowCropper(false);
@@ -3193,28 +3200,26 @@ export default function App() {
         />
       )}
 
-      {appLoading && (
-        <div className={`fixed inset-0 z-[100000] flex flex-col bg-appBg transition-opacity duration-[600ms] select-none ${loadingFadeOut ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}>
-          <TitleBar />
-          <div className="flex-1 flex items-center justify-center">
-            <div className="flex flex-col items-center">
-              <h1 className="text-5xl font-black text-white tracking-widest animate-pulse">ZABOR</h1>
-              {showInitConnectionError && (
-                <div className="flex flex-col items-center mt-2 animate-fade-in">
-                  <p className="text-danger font-bold text-center">
-                    {t(signalRService.isClientRejected ? 'main.connection.clientRejectedTitle' : 'main.connection.noConnection')}
+      <LoadingOverlay open={appLoading && !loadingFadeOut}>
+        <TitleBar />
+        <div className="flex-1 flex items-center justify-center">
+          <div data-loading-brand className="flex flex-col items-center" style={{ willChange: 'transform, opacity' }}>
+            <h1 className="text-5xl font-black text-white tracking-widest animate-pulse">ZABOR</h1>
+            {showInitConnectionError && (
+              <div className="flex flex-col items-center mt-2 animate-fade-in">
+                <p className="text-danger font-bold text-center">
+                  {t(signalRService.isClientRejected ? 'main.connection.clientRejectedTitle' : 'main.connection.noConnection')}
+                </p>
+                {signalRService.lastConnectionError && (
+                  <p className="text-white/60 text-xs mt-1 text-center max-w-[300px] break-words">
+                    {signalRService.lastConnectionError}
                   </p>
-                  {signalRService.lastConnectionError && (
-                    <p className="text-white/60 text-xs mt-1 text-center max-w-[300px] break-words">
-                      {signalRService.lastConnectionError}
-                    </p>
-                  )}
-                </div>
-              )}
-            </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
-      )}
+      </LoadingOverlay>
 
       {!appLoading && showReconnectingOverlay && isAuth && (
         <div className="fixed inset-0 z-[100000] flex flex-col bg-appBg select-none">
@@ -4314,7 +4319,7 @@ export default function App() {
       {renderModal('settings',
         <>
           <div className="relative transition-[margin] duration-[420ms] ease-[cubic-bezier(0.16,1,0.3,1)]" style={{ marginBottom: micTestPanelReserve }}>
-          <MicTestPanel isEnabled={noiseSuppression} isActive={settingsTab === 'audio'} onHeightChange={setMicTestPanelHeight} />
+          <MicTestPanel isEnabled={!ultraLowLatency && noiseSuppression} isActive={settingsTab === 'audio'} onHeightChange={setMicTestPanelHeight} />
           <div
             className="relative z-10 glass-modal w-[500px] flex flex-col overflow-hidden transition-[max-height] duration-[420ms] ease-[cubic-bezier(0.16,1,0.3,1)]"
             style={{ maxHeight: `min(90vh, calc(100vh - 4.5rem - ${micTestPanelReserve}px))` }}
@@ -4464,7 +4469,7 @@ export default function App() {
                   />
                 </div>
                 <NoiseSuppressionSettings
-                  isEnabled={noiseSuppression}
+                  isEnabled={ultraLowLatency ? false : noiseSuppression}
                   onEnabledChange={v => {
                     setNoiseSuppression(v);
                     webrtc.setNoiseSuppression(v);
@@ -4491,13 +4496,13 @@ export default function App() {
                     webrtc.setSmartNoiseModel(m);
                     settingsRef.current = { ...settingsRef.current, smartNoiseModel: m };
                   }}
-                  speechAnalyzer={speechAnalyzerEnabled}
+                  speechAnalyzer={ultraLowLatency ? false : speechAnalyzerEnabled}
                   onSpeechAnalyzerChange={v => {
                     setSpeechAnalyzerEnabled(v);
                     webrtc.setSpeechAnalyzerEnabled(v);
                     settingsRef.current = { ...settingsRef.current, speechAnalyzer: v };
                   }}
-                  echoCancellation={echoCancellationEnabled}
+                  echoCancellation={ultraLowLatency ? false : echoCancellationEnabled}
                   onEchoCancellationChange={v => {
                     setEchoCancellationEnabled(v);
                     webrtc.setEchoCancellationEnabled(v);

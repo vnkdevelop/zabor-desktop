@@ -649,3 +649,28 @@ test('getDiagnostics is single-flight and validates all native latency fields', 
   await assert.rejects(f.client.getDiagnostics(), /audio-protocol-invalid/);
   await f.dispose();
 });
+
+test('toggling ultraLowLatency preserves echoCancellation and noiseSuppression without mutating them', () => {
+  const root = path.resolve('.');
+  const appSource = readFileSync(path.join(root, 'src/renderer/src/App.tsx'), 'utf8');
+  const toggleStart = appSource.indexOf('const handleUltraLowLatencyToggle =');
+  const toggleEnd = appSource.indexOf('const closeChangePasswordModal =', toggleStart);
+  assert.ok(toggleStart > 0 && toggleEnd > toggleStart);
+  const toggleBody = appSource.slice(toggleStart, toggleEnd);
+  assert.ok(!toggleBody.includes('setEchoCancellationEnabled'));
+  assert.ok(!toggleBody.includes('setNoiseSuppression'));
+  assert.ok(!toggleBody.includes('setSpeechAnalyzerEnabled'));
+  assert.ok(!toggleBody.includes('zabor_pre_ultra_low_settings'));
+  const resetStart = appSource.indexOf('const resetToDefaults =');
+  const resetEnd = appSource.indexOf('const applySettings =', resetStart);
+  assert.ok(resetStart > 0 && resetEnd > resetStart);
+  const resetBody = appSource.slice(resetStart, resetEnd);
+  assert.ok(!resetBody.includes('setEchoCancellationEnabled(true)'));
+  assert.ok(!resetBody.includes('echoCancellation: true'));
+  const applyStart = appSource.indexOf('const applySettings =');
+  const applyEnd = appSource.indexOf('const containerElRef =', applyStart);
+  assert.ok(applyStart > 0 && applyEnd > applyStart);
+  const applyBody = appSource.slice(applyStart, applyEnd);
+  assert.ok(!applyBody.includes('zabor_pre_ultra_low_settings'));
+  assert.ok(!applyBody.includes('if (effectiveUltraLow)'));
+});

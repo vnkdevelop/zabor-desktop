@@ -53,11 +53,22 @@ impl ChatAction {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::shell) fn execute(
         self,
         engine: &mut ChatEngine,
         owner: &str,
         now: i64,
+    ) -> Result<(ChatResult, Vec<OutboundPacket>), ChatError> {
+        self.execute_with_presence(engine, owner, now, true)
+    }
+
+    pub(in crate::shell) fn execute_with_presence(
+        self,
+        engine: &mut ChatEngine,
+        owner: &str,
+        now: i64,
+        peer_online: bool,
     ) -> Result<(ChatResult, Vec<OutboundPacket>), ChatError> {
         if !self.valid() || engine.owner() != owner {
             return Err(ChatError::Packet);
@@ -81,26 +92,37 @@ impl ChatAction {
         let before = engine.messages_bounded(&peer, now, MAX_MESSAGES)?;
         ChatView::from_messages(owner, &peer, before)?;
         let packets = match self {
-            Self::Read { .. } => Vec::new(),
+            Self::Read { .. } => {
+                if !engine.key_changed(&peer) {
+                    let _ = engine.ensure_peer_key_from_store(&peer);
+                }
+                Vec::new()
+            }
             Self::Open { .. } => {
                 if engine.key_changed(&peer) {
                     Vec::new()
                 } else {
+                    let _ = engine.ensure_peer_key_from_store(&peer);
+                    let mut packets = vec![engine.open(&peer)?];
+                    if let Some(packet) = engine.sync_request(&peer)? {
+                        packets.push(packet);
+                    }
+                    packets.extend(engine.pending_deletions(&peer, now)?);
+                    packets
+                }
+            }
+            Self::SendText { text, .. } => engine.send_text_for_delivery(&peer, &text, now, peer_online)?,
+            Self::MarkRead { .. } => engine.mark_read(&peer, now)?,
+            Self::Delete { id, .. } => engine.remove(&peer, &id, now)?,
+            Self::Clear { .. } => engine.clear_conversation(&peer, now)?,
+            Self::RepinKey { .. } => {
+                engine.confirm_key_change(&peer)?;
                 let mut packets = vec![engine.open(&peer)?];
                 if let Some(packet) = engine.sync_request(&peer)? {
                     packets.push(packet);
                 }
                 packets.extend(engine.pending_deletions(&peer, now)?);
                 packets
-                }
-            }
-            Self::SendText { text, .. } => engine.send_text(&peer, &text, now)?,
-            Self::MarkRead { .. } => engine.mark_read(&peer, now)?,
-            Self::Delete { id, .. } => engine.remove(&peer, &id, now)?,
-            Self::Clear { .. } => engine.clear_conversation(&peer, now)?,
-            Self::RepinKey { .. } => {
-                engine.confirm_key_change(&peer)?;
-                Vec::new()
             }
             Self::Ready {} => unreachable!(),
         };
@@ -128,6 +150,8 @@ pub struct ChatFile {
     pub source_available: bool,
     pub transfer_state: String,
     pub progress: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_cleared: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -332,6 +356,7 @@ impl ChatView {
                                 .ok_or(ChatError::Packet)?,
                             transfer_state: transfer_state.into(),
                             progress,
+                            cache_cleared: file["cacheCleared"].as_bool().unwrap_or(false),
                         })
                     }
                     _ => return Err(ChatError::Packet),
@@ -369,9 +394,11 @@ impl ChatView {
         Ok(view)
     }
 
-    pub(in crate::shell) fn connection(&mut self, direct: bool, relay: bool) {
+    pub(in crate::shell) fn connection(&mut self, direct: bool, relay_only: bool, relay: bool) {
         self.connected = direct || relay;
-        self.route = if relay && !direct {
+        self.route = if direct {
+            if relay_only { "turn" } else { "p2p" }
+        } else if relay {
             "signalr"
         } else {
             "unknown"

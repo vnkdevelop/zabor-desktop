@@ -165,26 +165,53 @@ impl VoiceSession {
         controls: Arc<AudioControls>,
         #[cfg(windows)] audio_runtime: Arc<SharedAudio<NativeAudio>>,
     ) -> Result<(Self, mpsc::Receiver<MediaEvent>), MediaError> {
+        Self::new_with_ice(
+            hub,
+            user,
+            relay_only,
+            controls,
+            #[cfg(windows)]
+            audio_runtime,
+            None,
+        )
+        .await
+    }
+
+    pub async fn new_with_ice(
+        hub: &HubConnection,
+        user: &User,
+        relay_only: bool,
+        controls: Arc<AudioControls>,
+        #[cfg(windows)] audio_runtime: Arc<SharedAudio<NativeAudio>>,
+        cached_ice: Option<Vec<IceServerSettings>>,
+    ) -> Result<(Self, mpsc::Receiver<MediaEvent>), MediaError> {
         let local_id = user.id.clone();
         let (mut engine, events) = MediaEngine::new(local_id.clone());
         engine.bind_voice_audio_controls(controls.clone());
-        let settings = hub
-            .invoke("GetIceServers", vec![], Duration::from_secs(15))
-            .await
-            .map_err(|_| MediaError::Backend)?;
-        let servers: Vec<IceServerSettings> =
-            serde_json::from_value(settings["iceServers"].clone())
-                .map_err(|_| MediaError::Backend)?;
-        if relay_only
-            && !servers.iter().any(|server| {
+        let has_turn = |servers: &[IceServerSettings]| {
+            servers.iter().any(|server| {
                 server
                     .urls
                     .iter()
                     .any(|url| url.starts_with("turn:") || url.starts_with("turns:"))
             })
-        {
-            return Err(MediaError::Backend);
-        }
+        };
+        let servers = match cached_ice {
+            Some(servers) if !servers.is_empty() && (!relay_only || has_turn(&servers)) => servers,
+            _ => {
+                let settings = hub
+                    .invoke("GetIceServers", vec![], Duration::from_secs(15))
+                    .await
+                    .map_err(|_| MediaError::Backend)?;
+                let servers: Vec<IceServerSettings> =
+                    serde_json::from_value(settings["iceServers"].clone())
+                        .map_err(|_| MediaError::Backend)?;
+                if relay_only && !has_turn(&servers) {
+                    return Err(MediaError::Backend);
+                }
+                servers
+            }
+        };
         engine.configure_ice(servers, relay_only)?;
         Ok((
             Self {
@@ -463,6 +490,31 @@ impl VoiceSession {
                 .map_err(|_| MediaError::Backend)?;
         }
         Ok(())
+    }
+
+    pub async fn recover_failed_peer(
+        &mut self,
+        hub: &HubConnection,
+        peer: &str,
+    ) -> Result<(), MediaError> {
+        if !self.peers.contains(peer) || !self.engine.peer_needs_ice_reset(peer) {
+            return Ok(());
+        }
+        if self.local_id.as_str() >= peer && self.capture.is_none() {
+            return Ok(());
+        }
+        if self.engine.peer_has_local_offer(peer) {
+            let _ = self.engine.rollback_local_offer(peer).await;
+        }
+        let offer = self.engine.offer(peer, true).await?;
+        crate::flight_recorder::global().record(
+            crate::flight_recorder::DiagnosticEventKind::Voice,
+            "peer_ice_restart",
+            "failed_state",
+        );
+        hub.send("SendWebRTCOffer", vec![json!(peer), json!(offer)])
+            .await
+            .map_err(|_| MediaError::Backend)
     }
 
     pub(crate) async fn offer_next_channel_peer(&mut self, hub: &HubConnection) {
@@ -753,18 +805,22 @@ impl VoiceSession {
                 Ok(StreamCompletion::Stopped)
             }
             StreamOperation::Focus { peer } => {
-                crate::flight_recorder::global().record(
-                    crate::flight_recorder::DiagnosticEventKind::Stream,
-                    "op_start",
-                    &format!("kind=focus has_peer={}", peer.is_some()),
-                );
-                if peer.as_ref().is_some_and(|peer| !self.peers.contains(peer)) { return Err(MediaError::UnauthorizedPeer); }
-                self.set_stream_focus(hub, peer).await?;
-                crate::flight_recorder::global().record(
-                    crate::flight_recorder::DiagnosticEventKind::Stream,
-                    "op_ok",
-                    "completion=focused",
-                );
+                if peer.as_ref().is_some_and(|peer| !self.peers.contains(peer)) {
+                    crate::flight_recorder::global().record(
+                        crate::flight_recorder::DiagnosticEventKind::Stream,
+                        "focus_err",
+                        "unauthorized_peer",
+                    );
+                    return Err(MediaError::UnauthorizedPeer);
+                }
+                if let Err(error) = self.set_stream_focus(hub, peer).await {
+                    crate::flight_recorder::global().record(
+                        crate::flight_recorder::DiagnosticEventKind::Stream,
+                        "focus_err",
+                        &format!("{error:?}"),
+                    );
+                    return Err(error);
+                }
                 Ok(StreamCompletion::Focused)
             }
             operation => {

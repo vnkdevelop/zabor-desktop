@@ -2,15 +2,24 @@ use crate::audio_mix::{soft_limit_peak, AudioControls, AudioMixer};
 use crate::audio_settings::AudioSettings;
 use crate::media::MediaError;
 use crate::smart_gate::MicMetrics;
+use crate::voice_activity::VoiceActivity;
 use futures_util::FutureExt;
 use libwebrtc::audio_frame::AudioFrame;
 use libwebrtc::audio_source::{native::NativeAudioSource, AudioSourceOptions};
 use libwebrtc::native::apm::AudioProcessingModule;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::sync::{atomic::Ordering, Arc};
-use std::time::Instant;
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::Ordering,
+    Arc, Mutex,
+};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
-use zabor_core::{DenoiserKind, VoiceProfile};
+use zabor_core::{DenoiserKind, HqProfileConfig, VoiceProfile};
 use zabor_dsp::denoiser::{CausalHqPipeline, NullDenoiser, VoiceDenoiser};
 use zabor_dsp::expander::Crossfader;
 use zabor_dsp::filters::{UllConditioner, FRAME_LEN};
@@ -24,6 +33,174 @@ const SILERO_VAD_MODEL: &[u8] =
 const RNNOISE_FIXED_STRENGTH_DB: f32 = 30.0;
 const ULL_DTX_HANGOVER_SAMPLES: usize = 15_360;
 const ULL_DTX_MAX_PEAK: f32 = 0.004;
+const MIC_CALIBRATION_VERSION: u32 = 1;
+const MIC_CALIBRATION_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+const MIC_CALIBRATION_MAX_DEVICES: usize = 64;
+const MIC_CALIBRATION_MAX_BYTES: u64 = 64 * 1024;
+const MIC_CALIBRATION_MAX_GAIN_DB: f32 = 6.0;
+const MIC_CALIBRATION_CHECK_INTERVAL_FRAMES: u16 = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct MicCalibrationEntry {
+    gain_db: f32,
+    calibrated_at_unix: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct MicCalibrationFile {
+    version: u32,
+    devices: BTreeMap<String, MicCalibrationEntry>,
+}
+
+#[derive(Clone, Debug)]
+struct MicCalibrationStore {
+    path: PathBuf,
+    write_lock: Arc<Mutex<()>>,
+}
+
+impl MicCalibrationStore {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            write_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    fn default_store() -> Self {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        Self::new(
+            base.join("zabor-desktop-hybrid")
+                .join("mic-calibration.json"),
+        )
+    }
+
+    fn device_key(selected_input: &str) -> String {
+        let normalized = {
+            let trimmed = selected_input.trim();
+            if trimmed.is_empty() {
+                "default"
+            } else {
+                trimmed
+            }
+        };
+        let digest = Sha256::digest(normalized.as_bytes());
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        hex
+    }
+
+    fn read_file(&self) -> MicCalibrationFile {
+        let Ok(file) = std::fs::File::open(&self.path) else {
+            return MicCalibrationFile {
+                version: MIC_CALIBRATION_VERSION,
+                devices: BTreeMap::new(),
+            };
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MIC_CALIBRATION_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MIC_CALIBRATION_MAX_BYTES
+        {
+            return MicCalibrationFile {
+                version: MIC_CALIBRATION_VERSION,
+                devices: BTreeMap::new(),
+            };
+        }
+        match serde_json::from_slice::<MicCalibrationFile>(&bytes) {
+            Ok(parsed) if parsed.version == MIC_CALIBRATION_VERSION => parsed,
+            _ => MicCalibrationFile {
+                version: MIC_CALIBRATION_VERSION,
+                devices: BTreeMap::new(),
+            },
+        }
+    }
+
+    fn is_fresh(entry: MicCalibrationEntry, now_unix: u64) -> bool {
+        entry.gain_db.is_finite()
+            && (0.0..=MIC_CALIBRATION_MAX_GAIN_DB).contains(&entry.gain_db)
+            && entry.calibrated_at_unix > 0
+            && entry.calibrated_at_unix <= now_unix
+            && now_unix.saturating_sub(entry.calibrated_at_unix) < MIC_CALIBRATION_MAX_AGE_SECS
+    }
+
+    fn load_fresh_at(&self, selected_input: &str, now_unix: u64) -> Option<MicCalibrationEntry> {
+        let key = Self::device_key(selected_input);
+        let data = self.read_file();
+        data.devices
+            .get(&key)
+            .copied()
+            .filter(|entry| Self::is_fresh(*entry, now_unix))
+    }
+
+    fn save_at(&self, selected_input: &str, gain_db: f32, now_unix: u64) {
+        if !gain_db.is_finite() || now_unix == 0 {
+            return;
+        }
+        let Ok(_guard) = self.write_lock.lock() else {
+            return;
+        };
+        let Some(parent) = self.path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let mut data = self.read_file();
+        data.version = MIC_CALIBRATION_VERSION;
+        let key = Self::device_key(selected_input);
+        data.devices.insert(
+            key,
+            MicCalibrationEntry {
+                gain_db: gain_db.clamp(0.0, MIC_CALIBRATION_MAX_GAIN_DB),
+                calibrated_at_unix: now_unix,
+            },
+        );
+        while data.devices.len() > MIC_CALIBRATION_MAX_DEVICES {
+            let Some(oldest_key) = data
+                .devices
+                .iter()
+                .min_by_key(|(_, entry)| entry.calibrated_at_unix)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            data.devices.remove(&oldest_key);
+        }
+        let Ok(bytes) = serde_json::to_vec(&data) else {
+            return;
+        };
+        let Ok(mut temp) = tempfile::NamedTempFile::new_in(parent) else {
+            return;
+        };
+        use std::io::Write;
+        if temp.write_all(&bytes).is_err() || temp.as_file().sync_all().is_err() {
+            return;
+        }
+        let _ = temp.persist(&self.path);
+    }
+
+    fn save_async(&self, selected_input: String, gain_db: f32, now_unix: u64) {
+        let store = self.clone();
+        let _ = std::thread::Builder::new()
+            .name("zabor-mic-cal".into())
+            .spawn(move || {
+                store.save_at(&selected_input, gain_db, now_unix);
+            });
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 pub fn audio_source() -> NativeAudioSource {
     NativeAudioSource::new(
@@ -38,18 +215,44 @@ pub fn audio_source() -> NativeAudioSource {
     )
 }
 
-fn build_hq_pipeline(profile: VoiceProfile) -> Result<Option<CausalHqPipeline>, MediaError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HqPipelineKey {
+    denoiser: DenoiserKind,
+    expander_enabled: bool,
+    speech_analyzer: bool,
+}
+
+struct WarmHqSlot {
+    key: HqPipelineKey,
+    pipeline: CausalHqPipeline,
+}
+
+static WARM_HQ: Mutex<Option<WarmHqSlot>> = Mutex::new(None);
+
+fn hq_pipeline_key(profile: VoiceProfile) -> Option<HqPipelineKey> {
     let VoiceProfile::HighQuality(cfg) = profile else {
-        return Ok(None);
+        return None;
     };
     if !cfg.expander_enabled && !cfg.speech_analyzer {
-        return Ok(None);
+        return None;
     }
-    let effective_strength = if cfg.denoiser == DenoiserKind::RnnoiseV02 {
+    Some(HqPipelineKey {
+        denoiser: cfg.denoiser,
+        expander_enabled: cfg.expander_enabled,
+        speech_analyzer: cfg.speech_analyzer,
+    })
+}
+
+fn effective_hq_strength(cfg: HqProfileConfig) -> f32 {
+    if cfg.denoiser == DenoiserKind::RnnoiseV02 {
         RNNOISE_FIXED_STRENGTH_DB
     } else {
         cfg.suppression_strength
-    };
+    }
+}
+
+fn construct_hq_pipeline(cfg: HqProfileConfig) -> Result<CausalHqPipeline, MediaError> {
+    let effective_strength = effective_hq_strength(cfg);
     let denoiser: Box<dyn VoiceDenoiser> = if !cfg.expander_enabled {
         Box::new(NullDenoiser)
     } else {
@@ -61,7 +264,7 @@ fn build_hq_pipeline(profile: VoiceProfile) -> Result<Option<CausalHqPipeline>, 
             ),
             #[cfg(feature = "neural-dsp")]
             DenoiserKind::DeepFilterNet3 | DenoiserKind::DeepFilterNet3Ll => Box::new(
-                zabor_dsp::denoiser::DeepFilterOrtDenoiser::from_bytes(
+                zabor_dsp::denoiser::DeepFilterOrtDenoiser::from_static_bytes(
                     DEEPFILTER_LL_MODEL,
                     effective_strength,
                     0.0,
@@ -89,7 +292,90 @@ fn build_hq_pipeline(profile: VoiceProfile) -> Result<Option<CausalHqPipeline>, 
     } else {
         pipeline
     };
-    Ok(Some(pipeline))
+    Ok(pipeline)
+}
+
+fn take_warm_hq_pipeline(key: HqPipelineKey, cfg: HqProfileConfig) -> Option<CausalHqPipeline> {
+    let mut pipeline = {
+        let mut slot = WARM_HQ.lock().ok()?;
+        if slot.as_ref().is_some_and(|warm| warm.key == key) {
+            slot.take().map(|warm| warm.pipeline)
+        } else {
+            None
+        }
+    }?;
+    pipeline.set_strength(effective_hq_strength(cfg));
+    pipeline.set_manual_threshold_db(cfg.manual_threshold_db);
+    pipeline.set_flags(cfg.expander_enabled, cfg.auto_gain);
+    pipeline.reset().ok()?;
+    Some(pipeline)
+}
+
+fn store_warm_hq_pipeline(key: HqPipelineKey, mut pipeline: CausalHqPipeline) {
+    if pipeline.reset().is_err() {
+        return;
+    }
+    if let Ok(mut slot) = WARM_HQ.lock() {
+        if slot.is_none() {
+            *slot = Some(WarmHqSlot { key, pipeline });
+        }
+    }
+}
+
+pub fn prewarm_hq_pipeline(profile: VoiceProfile) {
+    #[cfg(not(feature = "neural-dsp"))]
+    {
+        let _ = profile;
+    }
+    #[cfg(feature = "neural-dsp")]
+    {
+        let VoiceProfile::HighQuality(cfg) = profile else {
+            return;
+        };
+        let Some(key) = hq_pipeline_key(profile) else {
+            return;
+        };
+        if WARM_HQ
+            .lock()
+            .ok()
+            .is_some_and(|slot| slot.as_ref().is_some_and(|warm| warm.key == key))
+        {
+            return;
+        }
+        let generation = WARM_HQ_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = std::thread::Builder::new()
+            .name("zabor-dsp-warmup".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let Ok(mut pipeline) = construct_hq_pipeline(cfg) else {
+                    return;
+                };
+                if pipeline.reset().is_err() {
+                    return;
+                }
+                if WARM_HQ_GENERATION.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                if let Ok(mut slot) = WARM_HQ.lock() {
+                    if WARM_HQ_GENERATION.load(Ordering::Acquire) == generation {
+                        *slot = Some(WarmHqSlot { key, pipeline });
+                    }
+                }
+            });
+    }
+}
+
+fn build_hq_pipeline(profile: VoiceProfile) -> Result<Option<CausalHqPipeline>, MediaError> {
+    let VoiceProfile::HighQuality(cfg) = profile else {
+        return Ok(None);
+    };
+    let Some(key) = hq_pipeline_key(profile) else {
+        return Ok(None);
+    };
+    if let Some(pipeline) = take_warm_hq_pipeline(key, cfg) {
+        return Ok(Some(pipeline));
+    }
+    construct_hq_pipeline(cfg).map(Some)
 }
 
 pub struct MicProcessor {
@@ -99,7 +385,13 @@ pub struct MicProcessor {
     profile: VoiceProfile,
     revision: u64,
     epoch: u64,
+    device_epoch: u64,
     hq: Option<CausalHqPipeline>,
+    calibration_store: Option<MicCalibrationStore>,
+    calibration_saved: bool,
+    calibrated_at_unix: Option<u64>,
+    calibration_check_frames: u16,
+    speaking_vad: VoiceActivity,
     ull: UllConditioner,
     mode_crossfade: Crossfader,
     prev_out: [f32; FRAME_LEN],
@@ -148,6 +440,26 @@ struct ProcessingIntent {
 
 impl MicProcessor {
     pub fn new(controls: Arc<AudioControls>, mixer: Arc<AudioMixer>) -> Result<Self, MediaError> {
+        Self::new_with_calibration_store(controls, mixer, Some(MicCalibrationStore::default_store()))
+    }
+
+    pub fn new_with_calibration_path(
+        controls: Arc<AudioControls>,
+        mixer: Arc<AudioMixer>,
+        path: &Path,
+    ) -> Result<Self, MediaError> {
+        Self::new_with_calibration_store(
+            controls,
+            mixer,
+            Some(MicCalibrationStore::new(path.to_path_buf())),
+        )
+    }
+
+    fn new_with_calibration_store(
+        controls: Arc<AudioControls>,
+        mixer: Arc<AudioMixer>,
+        calibration_store: Option<MicCalibrationStore>,
+    ) -> Result<Self, MediaError> {
         let (settings, revision) = {
             let settings = controls
                 .settings
@@ -160,18 +472,28 @@ impl MicProcessor {
         };
         let profile = settings.voice_profile();
         let epoch = controls.capture_epoch.load(Ordering::Acquire);
-        let hq = build_hq_pipeline(profile)?;
+        let device_epoch = controls.input_device_epoch.load(Ordering::Acquire);
+        let mut hq = build_hq_pipeline(profile)?;
+        if let Some(hq) = &mut hq {
+            hq.set_output_gain(settings.input_gain());
+        }
         let apm = profile
             .echo_cancellation_enabled()
             .then(|| AudioProcessingModule::new(true, false, false, false));
-        let processor = Self {
+        let mut processor = Self {
             controls,
             mixer,
             settings,
             profile,
             revision,
             epoch,
+            device_epoch,
             hq,
+            calibration_store,
+            calibration_saved: false,
+            calibrated_at_unix: None,
+            calibration_check_frames: 0,
+            speaking_vad: VoiceActivity::default(),
             ull: UllConditioner::new(48_000.0),
             mode_crossfade: Crossfader::new(FRAME_LEN),
             prev_out: [0.0; FRAME_LEN],
@@ -202,6 +524,7 @@ impl MicProcessor {
             cpu_count: 0,
             consecutive_overruns: 0,
         };
+        processor.apply_calibration_for_current_device();
         processor.publish_profile_diagnostics();
         Ok(processor)
     }
@@ -219,6 +542,7 @@ impl MicProcessor {
         };
         let profile = settings.voice_profile();
         let epoch = controls.capture_epoch.load(Ordering::Acquire);
+        let device_epoch = controls.input_device_epoch.load(Ordering::Acquire);
         let processor = Self {
             controls,
             mixer,
@@ -226,7 +550,13 @@ impl MicProcessor {
             profile,
             revision,
             epoch,
+            device_epoch,
             hq: None,
+            calibration_store: None,
+            calibration_saved: false,
+            calibrated_at_unix: None,
+            calibration_check_frames: 0,
+            speaking_vad: VoiceActivity::default(),
             ull: UllConditioner::new(48_000.0),
             mode_crossfade: Crossfader::new(FRAME_LEN),
             prev_out: [0.0; FRAME_LEN],
@@ -261,10 +591,104 @@ impl MicProcessor {
         Ok(processor)
     }
 
-    fn reset(&mut self) -> Result<(), MediaError> {
-        if let Some(hq) = &mut self.hq {
-            hq.reset().map_err(|_| MediaError::Microphone)?;
+    fn apply_calibration_for_current_device(&mut self) {
+        self.calibration_saved = false;
+        self.calibrated_at_unix = None;
+        self.calibration_check_frames = 0;
+        let auto_gain = matches!(
+            self.profile,
+            VoiceProfile::HighQuality(cfg) if cfg.auto_gain
+        );
+        let Some(hq) = &mut self.hq else {
+            return;
+        };
+        if !auto_gain {
+            hq.reset_agc();
+            return;
         }
+        let now = now_unix_secs();
+        if let Some(entry) = self
+            .calibration_store
+            .as_ref()
+            .and_then(|store| store.load_fresh_at(&self.settings.selected_input, now))
+        {
+            hq.apply_saved_agc_calibration(entry.gain_db);
+            self.calibration_saved = true;
+            self.calibrated_at_unix = Some(entry.calibrated_at_unix);
+        } else {
+            hq.reset_agc();
+        }
+    }
+
+    fn maybe_persist_or_expire_calibration(&mut self) {
+        let auto_gain = matches!(
+            self.profile,
+            VoiceProfile::HighQuality(cfg) if cfg.auto_gain
+        );
+        if !auto_gain {
+            return;
+        }
+        if self.calibration_saved {
+            self.calibration_check_frames = self.calibration_check_frames.wrapping_add(1);
+            if self.calibration_check_frames < MIC_CALIBRATION_CHECK_INTERVAL_FRAMES {
+                return;
+            }
+            self.calibration_check_frames = 0;
+            let now = now_unix_secs();
+            let expired = self.calibrated_at_unix.is_some_and(|saved_at| {
+                saved_at > now || now.saturating_sub(saved_at) >= MIC_CALIBRATION_MAX_AGE_SECS
+            });
+            if expired {
+                if let Some(hq) = &mut self.hq {
+                    hq.reset_agc();
+                }
+                self.calibration_saved = false;
+                self.calibrated_at_unix = None;
+            }
+            return;
+        }
+        if self.settings.input_gain() > 1.05 {
+            return;
+        }
+        let Some((calibrated, gain_db)) = self
+            .hq
+            .as_ref()
+            .map(|hq| (hq.is_agc_calibrated(), hq.agc_gain_db()))
+        else {
+            return;
+        };
+        if !calibrated {
+            return;
+        }
+        let now = now_unix_secs();
+        if now == 0 {
+            return;
+        }
+        if let Some(store) = &self.calibration_store {
+            store.save_async(self.settings.selected_input.clone(), gain_db, now);
+        }
+        self.calibration_saved = true;
+        self.calibrated_at_unix = Some(now);
+    }
+
+    fn reset(&mut self) -> Result<(), MediaError> {
+        self.reset_inner(true)
+    }
+
+    fn reset_for_gap(&mut self) -> Result<(), MediaError> {
+        self.reset_inner(false)
+    }
+
+    fn reset_inner(&mut self, reset_agc: bool) -> Result<(), MediaError> {
+        if let Some(hq) = &mut self.hq {
+            if reset_agc {
+                hq.reset().map_err(|_| MediaError::Microphone)?;
+            } else {
+                hq.reset_keep_calibration()
+                    .map_err(|_| MediaError::Microphone)?;
+            }
+        }
+        self.speaking_vad.reset();
         self.ull.reset();
         self.mode_crossfade.reset();
         self.prev_out.fill(0.0);
@@ -284,8 +708,13 @@ impl MicProcessor {
     fn refresh(&mut self, gap: bool) -> Result<(), MediaError> {
         let revision = self.controls.settings_revision.load(Ordering::Acquire);
         let epoch = self.controls.capture_epoch.load(Ordering::Acquire);
-        let mut reset = gap || epoch != self.epoch;
+        let device_epoch = self.controls.input_device_epoch.load(Ordering::Acquire);
+        let device_changed = device_epoch != self.device_epoch;
+        let mut reset = (!self.ull_only && gap) || epoch != self.epoch || device_changed;
+        let mut reset_agc = device_changed;
+        let mut reapply_calibration = device_changed;
         self.epoch = epoch;
+        self.device_epoch = device_epoch;
         if revision != self.revision {
             let (settings, revision) = {
                 let settings = self
@@ -333,6 +762,7 @@ impl MicProcessor {
             if !self.ull_only {
                 if rebuild_hq {
                     self.hq = build_hq_pipeline(self.profile)?;
+                    reapply_calibration = true;
                 }
                 if let Some(hq) = &mut self.hq {
                     if let VoiceProfile::HighQuality(cfg) = self.profile {
@@ -344,6 +774,7 @@ impl MicProcessor {
                         hq.set_strength(effective_strength);
                         hq.set_manual_threshold_db(cfg.manual_threshold_db);
                         hq.set_flags(cfg.expander_enabled, cfg.auto_gain);
+                        hq.set_output_gain(self.settings.input_gain());
                     }
                 }
                 if rebuild_apm {
@@ -352,12 +783,21 @@ impl MicProcessor {
                         .echo_cancellation_enabled()
                         .then(|| AudioProcessingModule::new(true, false, false, false));
                     reset = true;
+                    reset_agc = true;
+                    reapply_calibration = true;
                 }
             }
             self.publish_profile_diagnostics();
         }
         if reset {
-            self.reset()?;
+            if reset_agc {
+                self.reset()?;
+            } else {
+                self.reset_for_gap()?;
+            }
+        }
+        if reapply_calibration {
+            self.apply_calibration_for_current_device();
         }
         Ok(())
     }
@@ -564,8 +1004,10 @@ impl MicProcessor {
                 (target_cadence, zabor_dsp::jitter::UllCodec::Opus)
             };
         let target_frame = send_cadence.samples_48k();
-        if self.ull_last_tx_frame_len != 0 && self.ull_last_tx_frame_len != target_frame {
-            self.ull_tx_accum_len = 0;
+        if self.ull_last_tx_frame_len != 0
+            && self.ull_last_tx_frame_len != target_frame
+            && send_codec != zabor_dsp::jitter::UllCodec::Adpcm
+        {
             self.ull_prev_adpcm_len = 0;
             self.ull_adpcm.reset();
         }
@@ -876,7 +1318,12 @@ impl MicProcessor {
             sum_sq += f64::from(src) * f64::from(src);
         }
         let db = (20.0 * (sum_sq / 480.0).sqrt().max(1e-6).log10()).clamp(-100.0, 0.0) as f32;
-        let speaking = !muted && db > -48.0;
+        let speaking = if muted || self.settings.input_gain() <= 1e-4 {
+            self.speaking_vad.reset();
+            false
+        } else {
+            self.speaking_vad.process(&full)
+        };
         self.controls.mic_db.store(db.to_bits(), Ordering::Release);
         self.controls.speaking.store(speaking, Ordering::Release);
         let metrics = MicMetrics {
@@ -996,7 +1443,11 @@ impl MicProcessor {
 
     pub fn rebuild(&mut self) -> Result<(), MediaError> {
         self.controls.capture_restarting();
-        match Self::new(self.controls.clone(), self.mixer.clone()) {
+        match Self::new_with_calibration_store(
+            self.controls.clone(),
+            self.mixer.clone(),
+            self.calibration_store.clone(),
+        ) {
             Ok(processor) => {
                 *self = processor;
                 self.controls
@@ -1067,13 +1518,13 @@ impl MicProcessor {
             self.mixer.clear_reverse();
         }
         let mut output = [0.0_f32; FRAME_LEN];
-        let metrics = if self.profile.is_ultra_low_latency() {
+        let mut metrics = if self.profile.is_ultra_low_latency() {
             output.copy_from_slice(&input);
             self.ull.process_slice(&mut output);
             let gain = self.settings.input_gain();
             for s in &mut output {
                 let amplified = *s * gain;
-                *s = soft_limit_peak(amplified.abs(), 0.891, 0.995).copysign(amplified);
+                *s = soft_limit_peak(amplified.abs(), 0.95, 0.995).copysign(amplified);
             }
             self.send_ull_inline(&output);
             let rms = frame_rms(&output);
@@ -1109,6 +1560,7 @@ impl MicProcessor {
             }
             let level_db = hq.level_db();
             let active = hq.is_speech_active();
+            self.maybe_persist_or_expire_calibration();
             self.record_cpu_us(elapsed_us);
             MicMetrics {
                 db: level_db,
@@ -1135,16 +1587,28 @@ impl MicProcessor {
             output.fill(0.0);
         }
         let mut local = [0.0; FRAME_LEN];
-        let gain = if self.profile.is_ultra_low_latency() {
+        let is_ull = self.profile.is_ultra_low_latency();
+        let gain = if is_ull {
             1.0
         } else {
             self.settings.input_gain()
         };
         for ((target, local), sample) in frame.pcm.iter_mut().zip(&mut local).zip(output) {
-            let amplified = sample * gain;
-            *local = soft_limit_peak(amplified.abs(), 0.95, 0.995).copysign(amplified);
+            if is_ull {
+                *local = sample;
+            } else {
+                let amplified = sample * gain;
+                *local = soft_limit_peak(amplified.abs(), 0.95, 0.995).copysign(amplified);
+            }
             *target = to_pcm(*local);
         }
+        let voice_muted = self.controls.effectively_muted();
+        metrics.speaking = if voice_muted || self.settings.input_gain() <= 1e-4 {
+            self.speaking_vad.reset();
+            false
+        } else {
+            self.speaking_vad.process(&output)
+        };
         let current_epoch = self.controls.capture_epoch.load(Ordering::Acquire) == self.epoch;
         if monitoring
             && current_epoch
@@ -1172,6 +1636,17 @@ impl MicProcessor {
                 .store(frame.network_metrics.speaking, Ordering::Release);
         }
         Ok(())
+    }
+}
+
+impl Drop for MicProcessor {
+    fn drop(&mut self) {
+        if self.failed || self.ull_only {
+            return;
+        }
+        if let (Some(key), Some(hq)) = (hq_pipeline_key(self.profile), self.hq.take()) {
+            store_warm_hq_pipeline(key, hq);
+        }
     }
 }
 
@@ -1231,5 +1706,49 @@ impl MicSubmission {
                 Err(MediaError::Microphone)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    use super::*;
+
+    #[test]
+    fn calibration_store_persists_per_device_hashes_id_and_expires_weekly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mic-calibration.json");
+        let store = MicCalibrationStore::new(path.clone());
+        let now = 1_800_000_000;
+        let mic_a = "{0.0.1.00000000}.{aaaa-1111}";
+        let mic_b = "{0.0.1.00000000}.{bbbb-2222}";
+        store.save_at(mic_a, 4.2, now);
+        store.save_at(mic_b, 1.5, now);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(mic_a));
+        assert!(!raw.contains(mic_b));
+        let loaded_a = store.load_fresh_at(mic_a, now + 60).unwrap();
+        assert!((loaded_a.gain_db - 4.2).abs() < 1e-4);
+        let loaded_b = store.load_fresh_at(mic_b, now + MIC_CALIBRATION_MAX_AGE_SECS - 1).unwrap();
+        assert!((loaded_b.gain_db - 1.5).abs() < 1e-4);
+        assert!(store.load_fresh_at(mic_a, now + MIC_CALIBRATION_MAX_AGE_SECS).is_none());
+        assert!(store.load_fresh_at(mic_a, now - 10).is_none());
+    }
+
+    #[test]
+    fn calibration_store_fails_closed_on_corrupt_or_out_of_range_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mic-calibration.json");
+        let store = MicCalibrationStore::new(path.clone());
+        std::fs::write(&path, b"{not json").unwrap();
+        assert!(store.load_fresh_at("default", 1_800_000_000).is_none());
+        let key = MicCalibrationStore::device_key("default");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"version":1,"devices":{{"{key}":{{"gain_db":12.0,"calibrated_at_unix":1800000000}}}}}}"#
+            ),
+        )
+        .unwrap();
+        assert!(store.load_fresh_at("default", 1_800_000_010).is_none());
     }
 }

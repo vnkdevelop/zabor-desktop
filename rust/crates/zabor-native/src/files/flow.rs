@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 const PREFIX: &[u8] = b"\0\0\0\0ZBFC\x01";
 const MAX_RECEIPT: usize = 64 * 1024;
 const MAX_TRANSFERS: usize = 8;
-pub(crate) const MAX_INFLIGHT: usize = 4;
+pub(crate) const MAX_INFLIGHT: usize = 16;
 pub(crate) const MAX_CHUNK_BYTES: usize = 192 * 1024;
 pub(crate) const DEFAULT_MAX_MESSAGE_SIZE: usize = 64 * 1024;
 

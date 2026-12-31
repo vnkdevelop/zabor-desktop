@@ -127,6 +127,12 @@ impl Application {
             return Err(ApplicationError::Profile);
         }
         let audio_preferences = AudioPreferences::new(&settings);
+        #[cfg(all(feature = "neural-dsp", not(test)))]
+        if profile.is_some() {
+            if let Some(local_audio) = audio_preferences.settings() {
+                crate::microphone::prewarm_hq_pipeline(local_audio.voice_profile());
+            }
+        }
         let stop = CancellationToken::new();
         let intents = Arc::new(CriticalIntents::default());
         let audio_runtime =

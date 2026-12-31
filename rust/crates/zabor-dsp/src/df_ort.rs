@@ -10,7 +10,7 @@ use ort::session::{IoBinding, Session};
 use ort::value::Tensor;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use tar::Archive;
 
 pub(crate) fn ort_environment() -> Result<&'static Environment, DenoiserError> {
@@ -560,7 +560,126 @@ pub struct DeepFilterOrtDenoiser {
     label: &'static str,
 }
 
+struct PreparedDfModel {
+    cfg: DfConfig,
+    enc_patched: Vec<u8>,
+    enc_specs: Vec<StateSpec>,
+    erb_patched: Vec<u8>,
+    erb_specs: Vec<StateSpec>,
+    df_patched: Vec<u8>,
+    df_specs: Vec<StateSpec>,
+}
+
+fn prepare_df_model(model_bytes: &[u8]) -> Result<PreparedDfModel, DenoiserError> {
+    let gz = GzDecoder::new(model_bytes);
+    let mut archive = Archive::new(gz);
+    let mut enc_raw = Vec::new();
+    let mut erb_raw = Vec::new();
+    let mut df_raw = Vec::new();
+    let mut ini_text = String::new();
+    for entry in archive
+        .entries()
+        .map_err(|e| DenoiserError::Init(format!("tar entries: {e}")))?
+    {
+        let mut file = entry.map_err(|e| DenoiserError::Init(format!("tar entry: {e}")))?;
+        let path = file
+            .path()
+            .map_err(|e| DenoiserError::Init(format!("tar path: {e}")))?
+            .to_string_lossy()
+            .into_owned();
+        if path.ends_with("enc.onnx") {
+            file.read_to_end(&mut enc_raw)
+                .map_err(|e| DenoiserError::Init(format!("read enc: {e}")))?;
+        } else if path.ends_with("erb_dec.onnx") {
+            file.read_to_end(&mut erb_raw)
+                .map_err(|e| DenoiserError::Init(format!("read erb_dec: {e}")))?;
+        } else if path.ends_with("df_dec.onnx") {
+            file.read_to_end(&mut df_raw)
+                .map_err(|e| DenoiserError::Init(format!("read df_dec: {e}")))?;
+        } else if path.ends_with("config.ini") {
+            file.read_to_string(&mut ini_text)
+                .map_err(|e| DenoiserError::Init(format!("read config: {e}")))?;
+        }
+    }
+    if enc_raw.is_empty() || erb_raw.is_empty() || df_raw.is_empty() || ini_text.is_empty() {
+        return Err(DenoiserError::Init("incomplete deepfilter archive".into()));
+    }
+    let cfg = parse_df_config(&ini_text)?;
+    if cfg.sr != 48_000
+        || cfg.hop_size != FRAME_LEN
+        || cfg.df_lookahead != 0
+        || cfg.conv_lookahead != 0
+    {
+        return Err(DenoiserError::Init(
+            "ort backend requires 48kHz causal deepfilternet3-ll".into(),
+        ));
+    }
+    let enc_pads = [
+        ("/erb_conv0/0/Pad", [1, 1, 2, cfg.nb_erb]),
+        ("/erb_conv1/0/Pad", [1, cfg.conv_ch, 1, cfg.nb_erb]),
+        ("/erb_conv2/Pad", [1, cfg.conv_ch, 1, cfg.nb_erb / 2]),
+        ("/erb_conv3/0/Pad", [1, cfg.conv_ch, 1, cfg.nb_erb / 4]),
+        ("/df_conv0/0/Pad", [1, 2, 2, cfg.nb_df]),
+        ("/df_conv1/Pad", [1, cfg.conv_ch, 1, cfg.nb_df]),
+    ];
+    let erb_pads = [
+        ("/convt3/Pad", [1, cfg.conv_ch, 1, cfg.nb_erb / 4]),
+        ("/conv0_out/0/Pad", [1, cfg.conv_ch, 1, cfg.nb_erb]),
+    ];
+    let df_pads = [(
+        "/df_convp/df_convp.0/Pad",
+        [1, cfg.conv_ch, cfg.df_order - 1, cfg.nb_df],
+    )];
+    let (enc_patched, enc_specs) = patch_onnx_streaming(&enc_raw, &enc_pads, cfg.emb_hidden_dim)?;
+    let (erb_patched, erb_specs) = patch_onnx_streaming(&erb_raw, &erb_pads, cfg.emb_hidden_dim)?;
+    let (df_patched, df_specs) = patch_onnx_streaming(&df_raw, &df_pads, cfg.df_hidden_dim)?;
+    if enc_specs.len() != 7 || erb_specs.len() != 4 || df_specs.len() != 4 {
+        return Err(DenoiserError::Init(
+            "unexpected streaming state count in deepfilternet3-ll".into(),
+        ));
+    }
+    Ok(PreparedDfModel {
+        cfg,
+        enc_patched,
+        enc_specs,
+        erb_patched,
+        erb_specs,
+        df_patched,
+        df_specs,
+    })
+}
+
+fn cached_df_model(model_bytes: &'static [u8]) -> Result<Arc<PreparedDfModel>, DenoiserError> {
+    static CACHE: Mutex<Option<(usize, usize, Arc<PreparedDfModel>)>> = Mutex::new(None);
+    let key = (model_bytes.as_ptr() as usize, model_bytes.len());
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((ptr, len, ref prepared)) = *guard {
+            if ptr == key.0 && len == key.1 {
+                return Ok(prepared.clone());
+            }
+        }
+    }
+    let prepared = Arc::new(prepare_df_model(model_bytes)?);
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((key.0, key.1, prepared.clone()));
+    }
+    Ok(prepared)
+}
+
 impl DeepFilterOrtDenoiser {
+    pub fn from_static_bytes(
+        model_bytes: &'static [u8],
+        strength_db: f32,
+        post_filter_beta: f32,
+        label: &'static str,
+    ) -> Result<Self, DenoiserError> {
+        if !strength_db.is_finite() || !post_filter_beta.is_finite() {
+            return Err(DenoiserError::Init("non-finite deepfilter params".into()));
+        }
+        let prepared = cached_df_model(model_bytes)?;
+        Self::from_prepared(&prepared, strength_db, post_filter_beta, label)
+    }
+
     pub fn from_bytes(
         model_bytes: &[u8],
         strength_db: f32,
@@ -570,81 +689,24 @@ impl DeepFilterOrtDenoiser {
         if !strength_db.is_finite() || !post_filter_beta.is_finite() {
             return Err(DenoiserError::Init("non-finite deepfilter params".into()));
         }
-        let gz = GzDecoder::new(model_bytes);
-        let mut archive = Archive::new(gz);
-        let mut enc_raw = Vec::new();
-        let mut erb_raw = Vec::new();
-        let mut df_raw = Vec::new();
-        let mut ini_text = String::new();
-        for entry in archive
-            .entries()
-            .map_err(|e| DenoiserError::Init(format!("tar entries: {e}")))?
-        {
-            let mut file =
-                entry.map_err(|e| DenoiserError::Init(format!("tar entry: {e}")))?;
-            let path = file
-                .path()
-                .map_err(|e| DenoiserError::Init(format!("tar path: {e}")))?
-                .to_string_lossy()
-                .into_owned();
-            if path.ends_with("enc.onnx") {
-                file.read_to_end(&mut enc_raw)
-                    .map_err(|e| DenoiserError::Init(format!("read enc: {e}")))?;
-            } else if path.ends_with("erb_dec.onnx") {
-                file.read_to_end(&mut erb_raw)
-                    .map_err(|e| DenoiserError::Init(format!("read erb_dec: {e}")))?;
-            } else if path.ends_with("df_dec.onnx") {
-                file.read_to_end(&mut df_raw)
-                    .map_err(|e| DenoiserError::Init(format!("read df_dec: {e}")))?;
-            } else if path.ends_with("config.ini") {
-                file.read_to_string(&mut ini_text)
-                    .map_err(|e| DenoiserError::Init(format!("read config: {e}")))?;
-            }
-        }
-        if enc_raw.is_empty() || erb_raw.is_empty() || df_raw.is_empty() || ini_text.is_empty() {
-            return Err(DenoiserError::Init("incomplete deepfilter archive".into()));
-        }
-        let cfg = parse_df_config(&ini_text)?;
-        if cfg.sr != 48_000
-            || cfg.hop_size != FRAME_LEN
-            || cfg.df_lookahead != 0
-            || cfg.conv_lookahead != 0
-        {
-            return Err(DenoiserError::Init(
-                "ort backend requires 48kHz causal deepfilternet3-ll".into(),
-            ));
-        }
+        let prepared = prepare_df_model(model_bytes)?;
+        Self::from_prepared(&prepared, strength_db, post_filter_beta, label)
+    }
+
+    fn from_prepared(
+        prepared: &PreparedDfModel,
+        strength_db: f32,
+        post_filter_beta: f32,
+        label: &'static str,
+    ) -> Result<Self, DenoiserError> {
+        let cfg = &prepared.cfg;
+        let enc_specs = &prepared.enc_specs;
+        let erb_specs = &prepared.erb_specs;
+        let df_specs = &prepared.df_specs;
         let n_freqs = cfg.fft_size / 2 + 1;
-        let enc_pads = [
-            ("/erb_conv0/0/Pad", [1, 1, 2, cfg.nb_erb]),
-            ("/erb_conv1/0/Pad", [1, cfg.conv_ch, 1, cfg.nb_erb]),
-            ("/erb_conv2/Pad", [1, cfg.conv_ch, 1, cfg.nb_erb / 2]),
-            ("/erb_conv3/0/Pad", [1, cfg.conv_ch, 1, cfg.nb_erb / 4]),
-            ("/df_conv0/0/Pad", [1, 2, 2, cfg.nb_df]),
-            ("/df_conv1/Pad", [1, cfg.conv_ch, 1, cfg.nb_df]),
-        ];
-        let erb_pads = [
-            ("/convt3/Pad", [1, cfg.conv_ch, 1, cfg.nb_erb / 4]),
-            ("/conv0_out/0/Pad", [1, cfg.conv_ch, 1, cfg.nb_erb]),
-        ];
-        let df_pads = [(
-            "/df_convp/df_convp.0/Pad",
-            [1, cfg.conv_ch, cfg.df_order - 1, cfg.nb_df],
-        )];
-        let (enc_patched, enc_specs) =
-            patch_onnx_streaming(&enc_raw, &enc_pads, cfg.emb_hidden_dim)?;
-        let (erb_patched, erb_specs) =
-            patch_onnx_streaming(&erb_raw, &erb_pads, cfg.emb_hidden_dim)?;
-        let (df_patched, df_specs) =
-            patch_onnx_streaming(&df_raw, &df_pads, cfg.df_hidden_dim)?;
-        if enc_specs.len() != 7 || erb_specs.len() != 4 || df_specs.len() != 4 {
-            return Err(DenoiserError::Init(
-                "unexpected streaming state count in deepfilternet3-ll".into(),
-            ));
-        }
-        let mut enc = build_session(&enc_patched)?;
-        let mut erb_dec = build_session(&erb_patched)?;
-        let mut df_dec = build_session(&df_patched)?;
+        let mut enc = build_session(&prepared.enc_patched)?;
+        let mut erb_dec = build_session(&prepared.erb_patched)?;
+        let mut df_dec = build_session(&prepared.df_patched)?;
         let alloc = Allocator::default();
         let feat_erb = alloc_zero_tensor(&alloc, &[1, 1, 1, cfg.nb_erb])?;
         let feat_spec = alloc_zero_tensor(&alloc, &[1, 2, 1, cfg.nb_df])?;

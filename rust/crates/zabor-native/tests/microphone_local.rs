@@ -113,6 +113,88 @@ fn user_and_server_restrictions_independently_silence_the_capture_path() {
         .any(|sample| *sample != 0));
 }
 
+#[test]
+fn google_vad_drives_speaking_with_150ms_hangover_and_clears_immediately_on_mute() {
+    let (controls, _, mut mic) = processor(AudioSettings {
+        noise_suppression: false,
+        speech_analyzer: false,
+        ..AudioSettings::default()
+    });
+    let mut detected = false;
+    for block in 0..20 {
+        let voice: [f32; 480] = std::array::from_fn(|index| {
+            let t = (block * 480 + index) as f64 / 48_000.0;
+            ((t * std::f64::consts::TAU * 160.0).sin() * 0.10
+                + (t * std::f64::consts::TAU * 720.0).sin() * 0.04) as f32
+        });
+        let _ = mic.process(&voice, 1, false);
+        if controls.speaking.load(Ordering::Acquire) {
+            detected = true;
+        }
+    }
+    assert!(detected, "Google VAD must detect voiced speech");
+    let mut held_frames = 0_u32;
+    for _ in 0..40 {
+        let _ = mic.process(&[0.0; 480], 1, false);
+        if !controls.speaking.load(Ordering::Acquire) {
+            break;
+        }
+        held_frames += 1;
+    }
+    let mut detector = zabor_native::voice_activity::VoiceActivity::default();
+    for block in 0..20 {
+        let voice: [f32; 480] = std::array::from_fn(|index| {
+            let t = (block * 480 + index) as f64 / 48_000.0;
+            ((t * std::f64::consts::TAU * 160.0).sin() * 0.10
+                + (t * std::f64::consts::TAU * 720.0).sin() * 0.04) as f32
+        });
+        let _ = detector.process(&voice);
+    }
+    let mut expected_held = 0_u32;
+    for _ in 0..40 {
+        if !detector.process(&[0.0; 480]) {
+            break;
+        }
+        expected_held += 1;
+    }
+    assert_eq!(
+        held_frames, expected_held,
+        "MicProcessor speaking hold must match raw Google VAD hangover exactly without extra delay"
+    );
+    assert!(
+        held_frames >= 15,
+        "Google VAD hangover must be at least 150ms, got {held_frames} frames"
+    );
+    for block in 0..10 {
+        let voice: [f32; 480] = std::array::from_fn(|index| {
+            let t = (block * 480 + index) as f64 / 48_000.0;
+            ((t * std::f64::consts::TAU * 160.0).sin() * 0.10
+                + (t * std::f64::consts::TAU * 720.0).sin() * 0.04) as f32
+        });
+        let _ = mic.process(&voice, 1, false);
+    }
+    assert!(controls.speaking.load(Ordering::Acquire));
+    controls.set_user_state(true, false);
+    let _ = mic.process_monitored(&[0.1; 480], 1, false);
+    assert!(!controls.speaking.load(Ordering::Acquire));
+    controls.set_user_state(false, false);
+    controls.apply_settings(AudioSettings {
+        noise_suppression: false,
+        speech_analyzer: false,
+        input_volume: 0.0,
+        ..AudioSettings::default()
+    });
+    for block in 0..10 {
+        let voice: [f32; 480] = std::array::from_fn(|index| {
+            let t = (block * 480 + index) as f64 / 48_000.0;
+            ((t * std::f64::consts::TAU * 160.0).sin() * 0.10
+                + (t * std::f64::consts::TAU * 720.0).sin() * 0.04) as f32
+        });
+        let _ = mic.process(&voice, 1, false);
+    }
+    assert!(!controls.speaking.load(Ordering::Acquire));
+}
+
 #[tokio::test]
 async fn final_submission_rechecks_mute_epochs_and_cancellation_without_a_device() {
     let (controls, _, mut mic) = processor(AudioSettings {
@@ -286,4 +368,72 @@ fn missing_neural_features_cannot_silently_replace_noise_suppression_with_raw_au
     let controls = Arc::new(AudioControls::new(AudioSettings::default()));
     let mixer = Arc::new(AudioMixer::new(controls.clone()));
     assert!(MicProcessor::new(controls, mixer).is_err());
+}
+
+#[test]
+fn hq_calibration_persists_per_device_and_applies_immediately_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cal_path = dir.path().join("mic-calibration.json");
+    let settings_a = AudioSettings {
+        selected_input: "mic-a".into(),
+        noise_suppression: true,
+        speech_analyzer: false,
+        input_volume: 100.0,
+        ..AudioSettings::default()
+    };
+    let quiet_amp = (10.0_f64.powf(-26.0 / 20.0) * 2.0_f64.sqrt()) as f32;
+    let tone = |block: usize| -> [f32; 480] {
+        std::array::from_fn(|i| {
+            ((block * 480 + i) as f64 * std::f64::consts::TAU * 300.0 / 48_000.0).sin() as f32
+                * quiet_amp
+        })
+    };
+    let rms = |pcm: &[i16; 480]| -> f64 {
+        let sum: f64 = pcm
+            .iter()
+            .map(|&s| {
+                let v = f64::from(s) / 32768.0;
+                v * v
+            })
+            .sum();
+        (sum / pcm.len() as f64).sqrt()
+    };
+    let controls = Arc::new(AudioControls::new(settings_a.clone()));
+    let mixer = Arc::new(AudioMixer::new(controls.clone()));
+    let mut mic = MicProcessor::new_with_calibration_path(controls, mixer, &cal_path).unwrap();
+    for block in 0..240 {
+        let _ = mic.process(&tone(block), 1, false);
+    }
+    let calibrated_pcm = mic.process(&tone(240), 1, false);
+    let calibrated_rms = rms(&calibrated_pcm);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !cal_path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(cal_path.exists(), "calibration file was not persisted");
+    drop(mic);
+    let controls2 = Arc::new(AudioControls::new(settings_a));
+    let mixer2 = Arc::new(AudioMixer::new(controls2.clone()));
+    let mut mic2 = MicProcessor::new_with_calibration_path(controls2.clone(), mixer2, &cal_path).unwrap();
+    let first_pcm = mic2.process(&tone(0), 1, false);
+    let first_rms = rms(&first_pcm);
+    let ratio_db = 20.0 * (first_rms / calibrated_rms.max(1e-6)).log10();
+    assert!(
+        ratio_db.abs() < 0.5,
+        "restarted session should apply saved gain on frame 1, diff={ratio_db:.2} dB"
+    );
+    controls2.apply_settings(AudioSettings {
+        selected_input: "mic-b".into(),
+        noise_suppression: true,
+        speech_analyzer: false,
+        input_volume: 100.0,
+        ..AudioSettings::default()
+    });
+    let uncal_pcm = mic2.process(&tone(1), 1, false);
+    let uncal_rms = rms(&uncal_pcm);
+    let uncal_db = 20.0 * (uncal_rms / calibrated_rms.max(1e-6)).log10();
+    assert!(
+        uncal_db < -3.0,
+        "switching to uncalibrated mic-b should not inherit mic-a gain, diff={uncal_db:.2} dB"
+    );
 }

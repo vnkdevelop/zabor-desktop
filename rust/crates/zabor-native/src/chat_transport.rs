@@ -113,6 +113,7 @@ impl Drop for ChannelBinding {
 
 pub struct ChatTransport {
     owner: String,
+    relay_only: bool,
     engine: MediaEngine,
     media: mpsc::Receiver<MediaEvent>,
     events: Arc<inbox::EventInbox>,
@@ -120,6 +121,7 @@ pub struct ChatTransport {
     control: BTreeMap<String, ChannelBinding>,
     files: BTreeMap<String, ChannelBinding>,
     connecting: BTreeMap<String, Instant>,
+    files_connecting: BTreeMap<String, Instant>,
     stop: CancellationToken,
     changed: Arc<Notify>,
     #[cfg(debug_assertions)]
@@ -153,6 +155,7 @@ impl ChatTransport {
         let sender = events.clone();
         Ok(Self {
             owner,
+            relay_only: relay,
             engine,
             media,
             events,
@@ -160,6 +163,7 @@ impl ChatTransport {
             control: BTreeMap::new(),
             files: BTreeMap::new(),
             connecting: BTreeMap::new(),
+            files_connecting: BTreeMap::new(),
             stop,
             changed: Arc::new(Notify::new()),
             #[cfg(debug_assertions)]
@@ -189,10 +193,21 @@ impl ChatTransport {
             || self
                 .connecting
                 .get(peer)
-                .is_some_and(|started| started.elapsed() < Duration::from_secs(10))
+                .is_some_and(|started| started.elapsed() < Duration::from_secs(15))
+            || (self.control.contains_key(peer)
+                && self.engine.peer_is_connecting(peer)
+                && self
+                    .connecting
+                    .get(peer)
+                    .is_some_and(|started| started.elapsed() < Duration::from_secs(20)))
         {
             return Ok(());
         }
+        crate::flight_recorder::global().record(
+            crate::flight_recorder::DiagnosticEventKind::Chat,
+            "chat_p2p_reconnect",
+            "connect",
+        );
         self.disconnect_peer(peer);
         self.connecting.insert(peer.into(), Instant::now());
         let result = async {
@@ -240,10 +255,11 @@ impl ChatTransport {
             .ok_or(MediaError::InvalidSignal)?;
         match target {
             "ReceiveWebRTCOffer" => {
+                if self.engine.peer_needs_ice_reset(peer) {
+                    self.disconnect_peer(peer);
+                }
                 if let Some(answer) = self.engine.receive_offer(peer, payload).await? {
-                    self.connecting
-                        .entry(peer.into())
-                        .or_insert_with(Instant::now);
+                    self.connecting.insert(peer.into(), Instant::now());
                     hub.send(
                         "SendWebRTCAnswer",
                         vec![json!(peer), json!(format!("zabor-chat:{answer}"))],
@@ -303,6 +319,28 @@ impl ChatTransport {
         binding.credits.as_ref()?.consumption(binding.channel.clone(), frame)
     }
 
+    pub fn configure_ice(
+        &mut self,
+        ice: Vec<IceServerSettings>,
+        relay: bool,
+    ) -> Result<(), MediaError> {
+        self.relay_only = relay;
+        self.engine.configure_ice(ice, relay)
+    }
+
+    pub fn relay_only(&self) -> bool {
+        self.relay_only
+    }
+
+    pub fn files_open(&self, peer: &str) -> bool {
+        !self.stop.is_cancelled()
+            && self.files.get(peer).is_some_and(|binding| {
+                binding.is_open()
+                    && !binding.failed.load(Ordering::Acquire)
+                    && !binding.incompatible.load(Ordering::Acquire)
+            })
+    }
+
     pub fn control_open(&self, peer: &str) -> bool {
         !self.stop.is_cancelled() && self.control.get(peer).is_some_and(ChannelBinding::is_open)
     }
@@ -338,10 +376,55 @@ impl ChatTransport {
             .then_some(observed.open)
     }
 
+    pub async fn reconnect_files(&mut self, hub: &HubConnection, peer: &str) -> Result<(), MediaError> {
+        if self.stop.is_cancelled() {
+            return Err(MediaError::Backend);
+        }
+        if !self.control_open(peer) {
+            return self.connect(hub, peer).await;
+        }
+        if self.files_open(peer)
+            || self
+                .files_connecting
+                .get(peer)
+                .is_some_and(|started| started.elapsed() < Duration::from_secs(10))
+        {
+            return Ok(());
+        }
+        let lifetime = match self.engine.peer_lifetime(peer) {
+            Some(lifetime) if lifetime.is_alive() => lifetime,
+            _ => return self.connect(hub, peer).await,
+        };
+        self.files_connecting.insert(peer.into(), Instant::now());
+        let result = async {
+            let files = self.engine.create_data_channel(
+                peer,
+                "zabor-chat-files-v1",
+                DataChannelInit::default(),
+            )?;
+            self.attach(peer.into(), files, lifetime);
+            if let Some(offer) = self.engine.offer_when_stable(peer).await? {
+                hub.send(
+                    "SendWebRTCOffer",
+                    vec![json!(peer), json!(format!("zabor-chat:{offer}"))],
+                )
+                .await
+                .map_err(|_| MediaError::Backend)?;
+            }
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            self.files_connecting.remove(peer);
+        }
+        result
+    }
+
     pub fn disconnect_peer(&mut self, peer: &str) {
         self.control.remove(peer);
         self.files.remove(peer);
         self.connecting.remove(peer);
+        self.files_connecting.remove(peer);
         self.engine.disconnect_peer(peer);
     }
 
@@ -351,6 +434,7 @@ impl ChatTransport {
             channels.retain(|peer, _| friends.contains(peer));
         }
         self.connecting.retain(|peer, _| friends.contains(peer));
+        self.files_connecting.retain(|peer, _| friends.contains(peer));
     }
 
     fn handle_media_event(&mut self, event: MediaEvent) -> Option<ChatTransportEvent> {
@@ -406,13 +490,25 @@ impl ChatTransport {
                 binding.incompatibility_reported = true;
                 return Some(ChatTransportEvent::FilesIncompatible(peer.clone()));
             }
-            let failed = self
+            let failed_control = self
                 .control
                 .iter()
-                .chain(self.files.iter())
                 .find(|(_, binding)| binding.failed.load(Ordering::Acquire))
                 .map(|(peer, _)| peer.clone());
-            if let Some(peer) = failed {
+            if let Some(peer) = failed_control {
+                self.disconnect_peer(&peer);
+                return Some(ChatTransportEvent::Unavailable(peer));
+            }
+            let failed_file = self
+                .files
+                .iter()
+                .find(|(_, binding)| binding.failed.load(Ordering::Acquire))
+                .map(|(peer, _)| peer.clone());
+            if let Some(peer) = failed_file {
+                if self.control_open(&peer) {
+                    self.files.remove(&peer);
+                    continue;
+                }
                 self.disconnect_peer(&peer);
                 return Some(ChatTransportEvent::Unavailable(peer));
             }
@@ -422,7 +518,12 @@ impl ChatTransport {
                 event = self.events.next(blocked) => {
                     let event = event?;
                     if !self.stop.is_cancelled() && event.lifetime.is_alive() && event.active.load(Ordering::Acquire) {
-                        if let ChatTransportEvent::Unavailable(peer) = &event.event { self.disconnect_peer(peer); }
+                        match &event.event {
+                            ChatTransportEvent::Ready(peer) => { self.connecting.remove(peer); }
+                            ChatTransportEvent::FilesReady(peer) => { self.files_connecting.remove(peer); }
+                            ChatTransportEvent::Unavailable(peer) => self.disconnect_peer(peer),
+                            _ => {}
+                        }
                         return Some(event.event);
                     }
                 },
@@ -456,14 +557,22 @@ impl ChatTransport {
             self.control.get(&peer)
         };
         if let Some(current) = current.filter(|current| current.lifetime.is_same(&lifetime)) {
-            let previous = current.channel.id();
-            let incoming = channel.id();
-            if previous >= 0 && previous == incoming {
-                return;
-            }
-            if previous < 0 || incoming < 0 || previous < incoming {
-                channel.close();
-                return;
+            let replaceable_file = file
+                && (current.failed.load(Ordering::Acquire)
+                    || matches!(
+                        current.channel.state(),
+                        DataChannelState::Closed | DataChannelState::Closing
+                    ));
+            if !replaceable_file {
+                let previous = current.channel.id();
+                let incoming = channel.id();
+                if previous >= 0 && previous == incoming {
+                    return;
+                }
+                if previous < 0 || incoming < 0 || previous < incoming {
+                    channel.close();
+                    return;
+                }
             }
         }
         let sender = self.sender.clone();
@@ -544,6 +653,9 @@ impl ChatTransport {
                     if let Some(credits) = &callback_credits { credits.close(); }
                     callback_failed.store(true, Ordering::Release);
                     changed.notify_one();
+                    if file {
+                        return;
+                    }
                     ChatTransportEvent::Unavailable(id.clone())
                 }
                 _ => return,
@@ -1302,5 +1414,20 @@ mod tests {
                 }
             }
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_channel_failure_preserves_open_control_channel() {
+        let (alice, mut bob) = connected_file_pair().await;
+        assert!(bob.control_open("alice"));
+        assert!(bob.files_open("alice"));
+        let file_failed = bob.files["alice"].failed.clone();
+        file_failed.store(true, Ordering::Release);
+        bob.changed.notify_one();
+        alice.control["bob"].channel.send(b"control-survives", false).unwrap();
+        let event = timeout(Duration::from_secs(2), bob.next_event()).await.unwrap();
+        assert!(matches!(event, Some(ChatTransportEvent::Text(peer, text)) if peer == "alice" && text == "control-survives"));
+        assert!(bob.control_open("alice"));
+        assert!(!bob.files.contains_key("alice"));
     }
 }

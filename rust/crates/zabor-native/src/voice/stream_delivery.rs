@@ -26,6 +26,8 @@ pub(super) struct StreamRoutes {
     pub(super) selected: BTreeMap<String, Option<u64>>,
     probes: BTreeMap<String, VideoReceiver>,
     probe_deadlines: BTreeMap<String, (Instant, Option<u64>)>,
+    p2p_renegotiated_at: BTreeMap<String, Instant>,
+    p2p_renegotiate_attempts: BTreeMap<String, u32>,
     snapshots: BTreeSet<String>,
     last_stats: Instant,
 }
@@ -636,6 +638,84 @@ mod tests {
         runtime.seal_cleanup().unwrap();
         runtime.wait_for_cleanup().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn user_started_streaming_recovers_active_remote_video_after_stopped_race() {
+        let fixture = fixture([]).await;
+        let (hub, _events) = HubConnection::connect(&fixture.endpoint, None).await.unwrap();
+        let mut sender = session();
+        let (sender_engine, mut sender_events) = MediaEngine::new("peer".into());
+        sender.engine = sender_engine;
+        sender.peers.insert("owner".into());
+        sender.engine.authorize_peers(["owner".into()]);
+        let mut viewer = session();
+        let (viewer_engine, mut viewer_events) = MediaEngine::new("owner".into());
+        viewer.engine = viewer_engine;
+        let viewer_life = peer(&mut viewer);
+        let (source, _local_track) = frames();
+        sender.engine.set_video_with_quality(source.clone(), "low").unwrap();
+        let offer = sender.engine.offer("owner", false).await.unwrap();
+        let answer = viewer.engine.receive_offer("peer", &offer).await.unwrap().unwrap();
+        sender.engine.receive_answer("owner", &answer).await.unwrap();
+        viewer.handle(&hub, "UserStoppedStreaming", &[json!("peer")]).await.unwrap();
+        assert!(viewer.stream_stopped("peer"));
+        let late = viewer.engine.active_remote_video_track("peer");
+        if let Some((track, lifetime)) = late {
+            viewer.prepare_p2p_video("peer", track, lifetime);
+        }
+        assert!(viewer.streams.p2p_video.is_empty());
+        assert!(viewer.streams.probes.is_empty());
+        viewer.handle(&hub, "UserStartedStreaming", &[json!("peer")]).await.unwrap();
+        assert!(viewer.streams.streaming.contains("peer"));
+        assert!(viewer.streams.p2p_video.contains_key("peer"));
+        assert!(viewer.streams.probes.contains_key("peer"));
+        assert!(viewer.streams.probes["peer"].lifetime().is_same(&viewer_life));
+        while sender_events.try_recv().is_ok() {}
+        while viewer_events.try_recv().is_ok() {}
+        let shared = viewer.audio_runtime.clone();
+        let sender_shared = sender.audio_runtime.clone();
+        drop(viewer);
+        drop(sender);
+        shared.wait_for_cleanup().await.unwrap();
+        sender_shared.wait_for_cleanup().await.unwrap();
+        hub.close();
+        fixture.server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn p2p_probe_expiry_retries_while_peer_remains_streaming() {
+        let fixture = fixture([]).await;
+        let (hub, _events) = HubConnection::connect(&fixture.endpoint, None).await.unwrap();
+        let mut session = session();
+        let (engine, mut events) = MediaEngine::new("owner".into());
+        session.engine = engine;
+        let lifetime = peer(&mut session);
+        let (source, track) = frames();
+        session.streams.streaming.insert("peer".into());
+        session.prepare_p2p_video("peer", track, lifetime.clone());
+        assert!(session.streams.probes.contains_key("peer"));
+        session.streams.probe_deadlines.insert(
+            "peer".into(),
+            (Instant::now() - Duration::from_secs(1), None),
+        );
+        session.maintain_streams(&hub).await;
+        assert!(session.streams.probes.contains_key("peer"));
+        assert!(session.streams.probes["peer"].lifetime().is_same(&lifetime));
+        let MediaEvent::StreamVideoReady { lease, .. } = ready(&mut events, &source).await else {
+            panic!()
+        };
+        assert!(
+            session
+                .accept_stream_video_ready(&hub, "peer", None, &lifetime, &lease)
+                .await
+        );
+        assert_eq!(session.streams.selected["peer"], None);
+        let shared = session.audio_runtime.clone();
+        drop(session);
+        shared.wait_for_cleanup().await.unwrap();
+        hub.close();
+        fixture.server.await.unwrap();
+    }
 }
 
 impl Default for StreamRoutes {
@@ -654,6 +734,8 @@ impl Default for StreamRoutes {
             selected: BTreeMap::new(),
             probes: BTreeMap::new(),
             probe_deadlines: BTreeMap::new(),
+            p2p_renegotiated_at: BTreeMap::new(),
+            p2p_renegotiate_attempts: BTreeMap::new(),
             snapshots: BTreeSet::new(),
             last_stats: Instant::now(),
         }
@@ -791,6 +873,9 @@ impl VoiceSession {
         for peer in self.engine.peers_for_audio_mode_change() {
             if !renegotiate.contains(&peer) { renegotiate.push(peer); }
         }
+        for peer in self.engine.peers_needing_renegotiation() {
+            if !renegotiate.contains(&peer) { renegotiate.push(peer); }
+        }
         for peer in renegotiate {
             let _ = self.renegotiate(hub, &peer).await;
         }
@@ -807,11 +892,111 @@ impl VoiceSession {
             .filter(|(_, (deadline, _))| Instant::now() >= *deadline)
             .map(|(peer, (_, epoch))| (peer.clone(), *epoch))
             .collect::<Vec<_>>();
+        let mut p2p_expired = BTreeSet::new();
         for (peer, epoch) in expired {
             self.streams.probes.remove(&peer);
             self.streams.probe_deadlines.remove(&peer);
             if let Some(epoch) = epoch {
                 self.sfu_failure(hub, &peer, epoch, false).await;
+            } else {
+                p2p_expired.insert(peer);
+                crate::flight_recorder::global().record(
+                    crate::flight_recorder::DiagnosticEventKind::Stream,
+                    "p2p_probe_expired",
+                    "will_retry",
+                );
+            }
+        }
+        for peer in self.streams.streaming.clone() {
+            if self.stream_stopped(&peer)
+                || self.streams.selected.contains_key(&peer)
+                || self.streams.probes.get(&peer).is_some_and(VideoReceiver::is_alive)
+                || self.streams.delivery.get(&peer).is_some_and(|delivery| delivery.mode == DeliveryMode::Sfu)
+            {
+                continue;
+            }
+            let track = self
+                .streams
+                .p2p_video
+                .get(&peer)
+                .filter(|(_, lifetime)| lifetime.is_alive())
+                .cloned()
+                .or_else(|| {
+                    let found = self.engine.active_remote_video_track(&peer)?;
+                    self.streams.p2p_video.insert(peer.clone(), found.clone());
+                    Some(found)
+                });
+            let expired_this_tick = p2p_expired.contains(&peer);
+            if let Some((track, lifetime)) = track {
+                self.probe_video(&peer, track, lifetime, None);
+                let _ = self.engine.send_remote_control(
+                    &peer,
+                    zabor_input::Packet::Signal(zabor_input::Signal::KeyframeRequest),
+                );
+                if expired_this_tick
+                    && self
+                        .streams
+                        .p2p_renegotiate_attempts
+                        .get(&peer)
+                        .copied()
+                        .unwrap_or(0)
+                        < 4
+                {
+                    let attempts = self
+                        .streams
+                        .p2p_renegotiate_attempts
+                        .get(&peer)
+                        .copied()
+                        .unwrap_or(0);
+                    let backoff = Duration::from_secs((8_u64 << attempts.min(2)).min(30));
+                    if self
+                        .streams
+                        .p2p_renegotiated_at
+                        .get(&peer)
+                        .is_none_or(|started| started.elapsed() >= backoff)
+                    {
+                        self.streams
+                            .p2p_renegotiated_at
+                            .insert(peer.clone(), Instant::now());
+                        self.streams
+                            .p2p_renegotiate_attempts
+                            .insert(peer.clone(), attempts.saturating_add(1));
+                        crate::flight_recorder::global().record(
+                            crate::flight_recorder::DiagnosticEventKind::Stream,
+                            "p2p_stream_recovery_renegotiate",
+                            "probe_expired",
+                        );
+                        let _ = self.renegotiate(hub, &peer).await;
+                    }
+                }
+            } else {
+                let attempts = self
+                    .streams
+                    .p2p_renegotiate_attempts
+                    .get(&peer)
+                    .copied()
+                    .unwrap_or(0);
+                let backoff = Duration::from_secs((8_u64 << attempts.min(2)).min(30));
+                if attempts < 4
+                    && self
+                        .streams
+                        .p2p_renegotiated_at
+                        .get(&peer)
+                        .is_none_or(|started| started.elapsed() >= backoff)
+                {
+                    self.streams
+                        .p2p_renegotiated_at
+                        .insert(peer.clone(), Instant::now());
+                    self.streams
+                        .p2p_renegotiate_attempts
+                        .insert(peer.clone(), attempts.saturating_add(1));
+                    crate::flight_recorder::global().record(
+                        crate::flight_recorder::DiagnosticEventKind::Stream,
+                        "p2p_stream_recovery_renegotiate",
+                        "missing_track",
+                    );
+                    let _ = self.renegotiate(hub, &peer).await;
+                }
             }
         }
         let (failed, previews) = self.engine.sfu_expired(Instant::now());
@@ -863,6 +1048,12 @@ impl VoiceSession {
         self.streams
             .probe_deadlines
             .retain(|peer, _| self.streams.probes.contains_key(peer));
+        self.streams
+            .p2p_renegotiated_at
+            .retain(|peer, _| self.peers.contains(peer) && self.streams.streaming.contains(peer));
+        self.streams
+            .p2p_renegotiate_attempts
+            .retain(|peer, _| self.peers.contains(peer) && self.streams.streaming.contains(peer));
     }
 
     async fn publish_sfu(&mut self, hub: &HubConnection, epoch: u64) -> Result<(), MediaError> {
@@ -1089,6 +1280,17 @@ impl VoiceSession {
         {
             return;
         }
+        if self.streams.selected.get(peer) == Some(&None)
+            && self
+                .streams
+                .p2p_video
+                .get(peer)
+                .is_some_and(|(existing, existing_life)| {
+                    existing_life.is_same(&lifetime) && existing.id() == track.id()
+                })
+        {
+            return;
+        }
         self.streams
             .p2p_video
             .insert(peer.into(), (track.clone(), lifetime.clone()));
@@ -1152,6 +1354,8 @@ impl VoiceSession {
         }
         self.streams.probes.remove(peer);
         self.streams.probe_deadlines.remove(peer);
+        self.streams.p2p_renegotiated_at.remove(peer);
+        self.streams.p2p_renegotiate_attempts.remove(peer);
         self.streams.selected.insert(peer.into(), epoch);
         self.streams.snapshots.remove(peer);
         crate::flight_recorder::global().record(
@@ -1350,13 +1554,20 @@ impl VoiceSession {
                 {
                     self.streams.stopped.remove(peer);
                     self.streams.streaming.insert(peer.into());
-                    if let Some((track, lifetime)) = self
+                    self.streams.p2p_renegotiated_at.remove(peer);
+                    self.streams.p2p_renegotiate_attempts.remove(peer);
+                    let video = self
                         .streams
                         .p2p_video
                         .get(peer)
-                        .cloned()
                         .filter(|(_, lifetime)| lifetime.is_alive())
-                    {
+                        .cloned()
+                        .or_else(|| {
+                            let found = self.engine.active_remote_video_track(peer)?;
+                            self.streams.p2p_video.insert(peer.into(), found.clone());
+                            Some(found)
+                        });
+                    if let Some((track, lifetime)) = video {
                         let has_probe = self
                             .streams
                             .probes
@@ -1387,6 +1598,8 @@ impl VoiceSession {
                     self.streams.snapshots.remove(peer);
                     self.streams.probes.remove(peer);
                     self.streams.probe_deadlines.remove(peer);
+                    self.streams.p2p_renegotiated_at.remove(peer);
+                    self.streams.p2p_renegotiate_attempts.remove(peer);
                     self.streams.selected.remove(peer);
                     self.streams.reported.remove(peer);
                     self.streams.p2p_video.remove(peer);

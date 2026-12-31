@@ -285,6 +285,8 @@ struct Peer {
     video_defaults: Option<VideoSendDefaults>,
     stream_sender: Option<RtpSender>,
     needs_offer: bool,
+    offer_sent_at: Option<std::time::Instant>,
+    video_track_emitted: Arc<AtomicBool>,
     adaptive: AdaptiveVideo,
     remote_control: Option<RemoteChannel>,
     remote_retry_at: Option<std::time::Instant>,
@@ -537,6 +539,68 @@ impl MediaEngine {
 
     pub fn peer_lifetime(&self, peer: &str) -> Option<PeerLifetime> {
         self.peers.get(peer).map(|peer| peer.lifetime.clone())
+    }
+
+    pub(crate) fn peer_needs_ice_reset(&self, id: &str) -> bool {
+        self.peers.get(id).is_some_and(|peer| {
+            matches!(
+                peer.connection.connection_state(),
+                PeerConnectionState::Failed | PeerConnectionState::Closed
+            )
+        })
+    }
+
+    pub(crate) fn peer_is_connecting(&self, id: &str) -> bool {
+        self.peers.get(id).is_some_and(|peer| {
+            peer.lifetime.is_alive()
+                && matches!(
+                    peer.connection.connection_state(),
+                    PeerConnectionState::New
+                        | PeerConnectionState::Connecting
+                        | PeerConnectionState::Connected
+                )
+        })
+    }
+
+    pub(crate) fn peer_has_local_offer(&self, id: &str) -> bool {
+        self.peers.get(id).is_some_and(|peer| {
+            peer.connection.signaling_state() == SignalingState::HaveLocalOffer
+        })
+    }
+
+    pub(crate) async fn rollback_local_offer(&mut self, id: &str) -> Result<(), MediaError> {
+        let peer = self.peer(id)?;
+        if peer.connection.signaling_state() == SignalingState::HaveLocalOffer {
+            let rollback = SessionDescription::parse("", SdpType::Rollback)
+                .map_err(|_| MediaError::Backend)?;
+            peer.connection
+                .set_local_description(rollback)
+                .await
+                .map_err(|_| MediaError::Backend)?;
+            peer.offer_sent_at = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn peers_needing_renegotiation(&self) -> Vec<String> {
+        self.peers
+            .iter()
+            .filter(|(_, peer)| {
+                peer.needs_offer
+                    && peer.lifetime.is_alive()
+                    && (peer.connection.signaling_state() == SignalingState::Stable
+                        || (peer.connection.signaling_state() == SignalingState::HaveLocalOffer
+                            && peer
+                                .offer_sent_at
+                                .is_some_and(|sent| sent.elapsed() >= std::time::Duration::from_secs(6))))
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub(crate) fn active_remote_video_track(&self, id: &str) -> Option<(RtcVideoTrack, PeerLifetime)> {
+        let peer = self.peers.get(id)?;
+        active_remote_video_track_for(peer)
     }
 
     pub fn negotiated_max_message_size(&self, peer: &str) -> Option<usize> {
@@ -804,11 +868,14 @@ impl MediaEngine {
             let live = lifetime.clone();
             let events = self.events.clone();
             let peer_id = id.to_owned();
+            let video_track_emitted = Arc::new(AtomicBool::new(false));
+            let emitted = video_track_emitted.clone();
             connection.on_track(Some(Box::new(move |event| {
                 if !live.is_alive() {
                     return;
                 }
-                if matches!(event.track, MediaStreamTrack::Video(_))
+                let is_video = matches!(event.track, MediaStreamTrack::Video(_));
+                if is_video
                     && matches!(
                         event.transceiver.direction(),
                         RtpTransceiverDirection::Inactive
@@ -818,18 +885,24 @@ impl MediaEngine {
                 {
                     return;
                 }
-                let _ = events.try_send(MediaEvent::Track {
-                    peer: peer_id.clone(),
-                    stream: matches!(event.track, MediaStreamTrack::Audio(_))
-                        && event.transceiver.mid().is_some_and(|mid| {
-                            live.0
-                                .stream_audio_mids
-                                .lock()
-                                .is_ok_and(|mids| mids.contains(&mid))
-                        }),
-                    track: event.track,
-                    lifetime: live.clone(),
-                });
+                if events
+                    .try_send(MediaEvent::Track {
+                        peer: peer_id.clone(),
+                        stream: matches!(event.track, MediaStreamTrack::Audio(_))
+                            && event.transceiver.mid().is_some_and(|mid| {
+                                live.0
+                                    .stream_audio_mids
+                                    .lock()
+                                    .is_ok_and(|mids| mids.contains(&mid))
+                            }),
+                        track: event.track,
+                        lifetime: live.clone(),
+                    })
+                    .is_ok()
+                    && is_video
+                {
+                    emitted.store(true, Ordering::Release);
+                }
             })));
             let live = lifetime.clone();
             let events = self.events.clone();
@@ -959,6 +1032,8 @@ impl MediaEngine {
                     video_defaults,
                     stream_sender,
                     needs_offer: false,
+                    offer_sent_at: None,
+                    video_track_emitted,
                     adaptive: AdaptiveVideo::default(),
                     remote_control,
                     remote_retry_at: None,
@@ -1018,14 +1093,35 @@ impl MediaEngine {
             .set_local_description(offer.clone())
             .await
             .map_err(|_| MediaError::Backend)?;
+        peer.offer_sent_at = Some(std::time::Instant::now());
         Ok(json!({"type":"offer","sdp":offer.to_string(),"epoch":peer.epoch,"allowRemoteControl":allowed,"remoteControlProtocol":2}).to_string())
     }
 
     pub async fn offer_when_stable(&mut self, id: &str) -> Result<Option<String>, MediaError> {
         let peer = self.peer(id)?;
-        if peer.connection.signaling_state() != SignalingState::Stable {
-            peer.needs_offer = true;
-            return Ok(None);
+        let state = peer.connection.signaling_state();
+        if state != SignalingState::Stable {
+            if state == SignalingState::HaveLocalOffer
+                && peer
+                    .offer_sent_at
+                    .is_some_and(|sent| sent.elapsed() >= std::time::Duration::from_secs(6))
+            {
+                let rollback = SessionDescription::parse("", SdpType::Rollback)
+                    .map_err(|_| MediaError::Backend)?;
+                peer.connection
+                    .set_local_description(rollback)
+                    .await
+                    .map_err(|_| MediaError::Backend)?;
+                peer.offer_sent_at = None;
+                crate::flight_recorder::global().record(
+                    crate::flight_recorder::DiagnosticEventKind::Stream,
+                    "offer_rollback_stale",
+                    "have_local_offer_timeout",
+                );
+            } else {
+                peer.needs_offer = true;
+                return Ok(None);
+            }
         }
         peer.needs_offer = false;
         self.offer(id, false).await.map(Some)
@@ -1040,6 +1136,8 @@ impl MediaEngine {
         let polite = self.local_id.as_str() > id;
         let allowed = self.remote_allowed && self.has_live_video();
         let ultra_voice = self.ultra_voice();
+        let data_only = self.data_only;
+        let events = self.events.clone();
         let peer = self.peer(id)?;
         if peer.connection.signaling_state() != SignalingState::Stable {
             if !polite {
@@ -1052,6 +1150,7 @@ impl MediaEngine {
                 .set_local_description(rollback)
                 .await
                 .map_err(|_| MediaError::Backend)?;
+            peer.offer_sent_at = None;
         }
         peer.ignored_offer = false;
         let sdp = value["sdp"].as_str().ok_or(MediaError::InvalidSignal)?;
@@ -1061,10 +1160,12 @@ impl MediaEngine {
         } else {
             return Err(MediaError::Backend);
         }
+        peer.video_track_emitted.store(false, Ordering::Release);
         peer.connection
             .set_remote_description(description)
             .await
             .map_err(|_| MediaError::Backend)?;
+        peer.offer_sent_at = None;
         flush_candidates(peer).await?;
         if let Some(channel) = peer.remote_control.as_mut() {
             channel.metadata(&value);
@@ -1079,10 +1180,20 @@ impl MediaEngine {
             .set_local_description(answer.clone())
             .await
             .map_err(|_| MediaError::Backend)?;
+        if !data_only && !peer.video_track_emitted.load(Ordering::Acquire) {
+            if let Some((track, lifetime)) = active_remote_video_track_for(peer) {
+                let _ = events.try_send(MediaEvent::Track {
+                    peer: id.into(),
+                    stream: false,
+                    track: MediaStreamTrack::Video(track),
+                    lifetime,
+                });
+            }
+        }
         if peer.needs_offer {
             peer.needs_offer = false;
             let lifetime = peer.lifetime.clone();
-            let _ = self.events.try_send(MediaEvent::Renegotiate {
+            let _ = events.try_send(MediaEvent::Renegotiate {
                 peer: id.into(),
                 lifetime,
             });
@@ -1093,6 +1204,8 @@ impl MediaEngine {
     pub async fn receive_answer(&mut self, id: &str, payload: &str) -> Result<(), MediaError> {
         let value = parse_signal(payload)?;
         let ultra_voice = self.ultra_voice();
+        let data_only = self.data_only;
+        let events = self.events.clone();
         let peer = self.peer(id)?;
         if value["epoch"]
             .as_u64()
@@ -1108,19 +1221,31 @@ impl MediaEngine {
         } else {
             return Err(MediaError::Backend);
         }
+        peer.video_track_emitted.store(false, Ordering::Release);
         peer.connection
             .set_remote_description(description)
             .await
             .map_err(|_| MediaError::Backend)?;
+        peer.offer_sent_at = None;
         flush_candidates(peer).await?;
         peer.ignored_offer = false;
         if let Some(channel) = peer.remote_control.as_mut() {
             channel.metadata(&value);
         }
+        if !data_only && !peer.video_track_emitted.load(Ordering::Acquire) {
+            if let Some((track, lifetime)) = active_remote_video_track_for(peer) {
+                let _ = events.try_send(MediaEvent::Track {
+                    peer: id.into(),
+                    stream: false,
+                    track: MediaStreamTrack::Video(track),
+                    lifetime,
+                });
+            }
+        }
         if peer.needs_offer {
             peer.needs_offer = false;
             let lifetime = peer.lifetime.clone();
-            let _ = self.events.try_send(MediaEvent::Renegotiate {
+            let _ = events.try_send(MediaEvent::Renegotiate {
                 peer: id.into(),
                 lifetime,
             });
@@ -1198,6 +1323,26 @@ impl Drop for MediaEngine {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+fn active_remote_video_track_for(peer: &Peer) -> Option<(RtcVideoTrack, PeerLifetime)> {
+    if !peer.lifetime.is_alive() {
+        return None;
+    }
+    for transceiver in peer.connection.transceivers().into_iter().rev() {
+        if !matches!(
+            transceiver.current_direction(),
+            Some(RtpTransceiverDirection::RecvOnly | RtpTransceiverDirection::SendRecv)
+        ) {
+            continue;
+        }
+        if let Some(MediaStreamTrack::Video(track)) = transceiver.receiver().track() {
+            if track.state() == libwebrtc::media_stream_track::RtcTrackState::Live {
+                return Some((track, peer.lifetime.clone()));
+            }
+        }
+    }
+    None
 }
 
 async fn flush_candidates(peer: &mut Peer) -> Result<(), MediaError> {
@@ -1833,5 +1978,24 @@ mod tests {
             assert_eq!(observer.wakes.load(Ordering::Acquire), 1);
             println!("peer acceptance cancellation poison={poison} wake_after_gate_release=true idempotent=true physical_audio=false");
         }
+    }
+
+    #[tokio::test]
+    async fn stale_have_local_offer_rolls_back_and_allows_renegotiation() {
+        let (mut engine, _events) = MediaEngine::new("alice".into());
+        engine.authorize_peers(["bob".into()]);
+        let _offer = engine.offer("bob", false).await.unwrap();
+        assert_eq!(engine.peers["bob"].connection.signaling_state(), SignalingState::HaveLocalOffer);
+        assert!(engine.offer_when_stable("bob").await.unwrap().is_none());
+        assert!(engine.peers["bob"].needs_offer);
+        assert!(engine.peers_needing_renegotiation().is_empty());
+        engine.peers.get_mut("bob").unwrap().offer_sent_at =
+            Some(std::time::Instant::now() - Duration::from_secs(7));
+        assert_eq!(engine.peers_needing_renegotiation(), vec!["bob".to_owned()]);
+        let fresh = engine.offer_when_stable("bob").await.unwrap();
+        assert!(fresh.is_some());
+        assert!(!engine.peers["bob"].needs_offer);
+        assert_eq!(engine.peers["bob"].connection.signaling_state(), SignalingState::HaveLocalOffer);
+        engine.close();
     }
 }

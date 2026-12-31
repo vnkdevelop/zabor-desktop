@@ -1623,3 +1623,40 @@ test('concurrent idempotent reads coalesce onto a single native account action',
   assert.equal(refreshCalls, 1);
   f.client.dispose();
 });
+
+test('join after a transiently rejected leave proceeds once the leave finishes while session remains ready', async () => {
+  const f = fixture();
+  await f.client.connect(); await f.client.login('fixture', 'fixture-only');
+  const heldLeave = deferred();
+  f.handlers.set('leave-voice', () => heldLeave.promise);
+  f.handlers.set('voice', () => voiceReply({ kind: 'joined', id: 'channel', users: [bootstrap().user] }, channelVoice(), 4));
+  const leave = f.client.leaveVoice();
+  const joined = f.client.voiceAction({ kind: 'join', id: 'channel' });
+  heldLeave.reject({ code: 'cancelled', key: 'validation.connectionError' });
+  await assert.rejects(leave);
+  const result = await joined;
+  assert.equal(result.kind, 'joined');
+  assert.equal(result.id, 'channel');
+  assert.equal(f.voices.at(-1).channelId, 'channel');
+  f.client.dispose();
+});
+
+test('native connected event after disconnect notifies connectivity immediately while waiting for resume confirmation', async () => {
+  const f = fixture();
+  const states = [];
+  await f.client.connect(); await f.client.login('fixture', 'fixture-only');
+  f.client.onConnectionUpdate(connected => states.push(connected));
+  f.polls[0].resolve({ generation: 1, events: [{ sequence: 2, event: { kind: 'disconnected' } }] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.client.isConnected(), false);
+  assert.equal(f.client.isSessionReady(), false);
+  f.polls[1].resolve({ generation: 1, events: [{ sequence: 3, event: { kind: 'connected' } }] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.client.isConnected(), true);
+  assert.equal(f.client.isSessionReady(), false);
+  assert.deepEqual(states.slice(-3), [true, false, true]);
+  f.handlers.set('resume-session', () => ({ generation: 1, eventSequence: 4, result: { kind: 'session-resumed', data: bootstrap() } }));
+  assert.equal(await f.client.resumeSession(), 'restored');
+  assert.equal(f.client.isSessionReady(), true);
+  f.client.dispose();
+});

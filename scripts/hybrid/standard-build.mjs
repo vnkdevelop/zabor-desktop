@@ -95,9 +95,7 @@ export function build({ installerOnly = false, install = false } = {}) {
     runCmd(['node', 'node_modules/vite/bin/vite.js', 'build', '--config', 'vite.hybrid.config.ts', '--mode', 'hybrid-standard'], repository, environment);
     process.stdout.write('Building the Rust application...\n');
     const offlineFlag = process.env.CI === 'true' ? [] : ['--offline'];
-    runCmd([cargo, 'build', '--manifest-path', 'rust/Cargo.toml', '-p', 'zabor-hybrid-prototype', '--bin', 'zabor-hybrid', '--release', '--target', target,
-      '--no-default-features', '--features', 'hybrid-standard', '--locked', ...offlineFlag], repository, environment);
-    runCmd([cargo, 'build', '--manifest-path', 'rust/Cargo.toml', '-p', 'zabor-hybrid-prototype', '--bin', 'zabor-hybrid-updater', '--release', '--target', target,
+    runCmd([cargo, 'build', '--manifest-path', 'rust/Cargo.toml', '-p', 'zabor-hybrid-prototype', '--bin', 'zabor-hybrid', '--bin', 'zabor-hybrid-updater', '--release', '--target', target,
       '--no-default-features', '--features', 'hybrid-standard', '--locked', ...offlineFlag], repository, environment);
   }
   const frontend = verifyProductionFrontend(path.join(repository, 'dist/hybrid-standard'));

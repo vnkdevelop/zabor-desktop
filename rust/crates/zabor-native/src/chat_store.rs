@@ -491,6 +491,19 @@ impl ChatStore {
             .map_err(StoreError::database)
     }
 
+    pub fn restore_peer_files_available(
+        &self,
+        owner: &str,
+        peer: &str,
+    ) -> Result<usize, StoreError> {
+        self.connection
+            .execute(
+                "UPDATE messages SET body=json_set(body,'$.file.transferState','missing','$.file.progress',0) WHERE owner=?1 AND conversation=?2 AND json_extract(body,'$.senderId')=?2 AND json_extract(body,'$.kind')='file' AND json_extract(body,'$.file.storedName') IS NULL AND json_extract(body,'$.file.savedPath') IS NULL AND json_extract(body,'$.file.transferState')='sender-offline'",
+                params![owner, peer],
+            )
+            .map_err(StoreError::database)
+    }
+
     pub fn file_deletions(
         &self,
         owner: &str,
@@ -879,5 +892,36 @@ mod tests {
         assert_eq!(saved.file.unwrap()["transferState"], "missing");
         let unsaved = store.message("owner", "peer", "unsaved", now).unwrap().unwrap();
         assert_eq!(unsaved.file.unwrap()["transferState"], "sender-offline");
+    }
+
+    #[test]
+    fn restore_peer_files_available_restores_only_sender_offline_files() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(&temporary.path().join("chat.sqlite3")).unwrap();
+        let now = EPOCH_TEST_MS;
+        let base = |id: &str, state: &str, stored: serde_json::Value, saved: serde_json::Value| ChatMessage {
+            id: id.into(),
+            owner_id: "owner".into(),
+            conversation_id: "peer".into(),
+            sender_id: "peer".into(),
+            target_id: "owner".into(),
+            kind: "file".into(),
+            text: String::new(),
+            created_at: now,
+            sequence: 1,
+            delivery: "delivered".into(),
+            file: Some(serde_json::json!({"name":"a.bin","size":4,"sha256":"a".repeat(64),"storedName":stored,"savedPath":saved,"sourceAvailable":false,"transferState":state,"progress":0})),
+        };
+        store.save(&base("offline", "missing", serde_json::Value::Null, serde_json::Value::Null), now).unwrap();
+        store.save(&base("deleted", "deleted", serde_json::Value::Null, serde_json::Value::Null), now).unwrap();
+        store.save(&base("cached", "available", serde_json::json!("abc.bin"), serde_json::Value::Null), now).unwrap();
+        store.save(&base("saved", "missing", serde_json::Value::Null, serde_json::json!("C:/saved/a.bin")), now).unwrap();
+        assert_eq!(store.mark_peer_files_unavailable("owner", "peer", now).unwrap(), 1);
+        assert_eq!(store.message("owner", "peer", "offline", now).unwrap().unwrap().file.unwrap()["transferState"], "sender-offline");
+        assert_eq!(store.restore_peer_files_available("owner", "peer").unwrap(), 1);
+        assert_eq!(store.message("owner", "peer", "offline", now).unwrap().unwrap().file.unwrap()["transferState"], "missing");
+        assert_eq!(store.message("owner", "peer", "deleted", now).unwrap().unwrap().file.unwrap()["transferState"], "deleted");
+        assert_eq!(store.message("owner", "peer", "cached", now).unwrap().unwrap().file.unwrap()["transferState"], "available");
+        assert_eq!(store.message("owner", "peer", "saved", now).unwrap().unwrap().file.unwrap()["transferState"], "missing");
     }
 }

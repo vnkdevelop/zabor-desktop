@@ -237,7 +237,16 @@
     "routeP2p": "direct p2p connection",
     "routeTurn": "secure turn gateway",
     "routeRelay": "server relay (text)",
-    "copySelected": "copy selected"
+    "copySelected": "copy selected",
+    "keyChangedTitle": "contact encryption key changed",
+    "keyChangedExplain": "sending and receiving messages is blocked until you accept the new key — the contact may have reinstalled the app or switched devices",
+    "keyBlockedInput": "accept the contact's new key to resume sending messages and files",
+    "keyAcceptNow": "accept key",
+    "zoomIn": "zoom in",
+    "zoomOut": "zoom out",
+    "zoomReset": "reset zoom",
+    "loadingImage": "loading image...",
+    "tapToLoadImage": "click to load"
   },
   "auth": {
     "login": "login",
@@ -255,6 +264,9 @@
     "creating": "creating...",
     "create": "create",
     "cropTitle": "crop avatar",
+    "cropZoom": "zoom",
+    "cropHint": "drag the image to move",
+    "cropReset": "reset",
     "captcha": "code from image",
     "captchaPlaceholder": "characters",
     "refreshCaptcha": "refresh",

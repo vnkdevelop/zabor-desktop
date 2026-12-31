@@ -78,7 +78,7 @@ impl VoiceLeave<'_> {
                 *self.abandoned_call,
                 |target| async move {
                     if target == "LeaveChannel" {
-                        let confirmed = connection.invoke(target, Vec::new(), Duration::from_secs(5)).await.is_ok();
+                        let confirmed = connection.invoke(target, Vec::new(), Duration::from_secs(8)).await.is_ok();
                         if !confirmed { connection.close(); }
                         confirmed
                     } else {
@@ -200,7 +200,7 @@ pub(super) async fn send_leave_hints<F: Future<Output = bool>>(
         };
     }
     let target = if was_call { "EndCall" } else { "LeaveChannel" };
-    let timeout = if was_call { Duration::from_millis(750) } else { Duration::from_secs(6) };
+    let timeout = if was_call { Duration::from_millis(750) } else { Duration::from_secs(9) };
     result.left = tokio::select! {
         biased;
         _ = stop.cancelled() => false,

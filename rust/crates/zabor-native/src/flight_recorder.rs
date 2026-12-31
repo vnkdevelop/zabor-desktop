@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,9 @@ pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_FILE_BYTES: u64 = 512 * 1024;
 pub const REPORT_MAX_ENTRIES: usize = 250;
 pub const REPORT_MAX_BYTES: usize = 48 * 1024;
+const REPORT_FALLBACK_MAX_ENTRIES: usize = 50;
+const REPORT_PRE_CONTEXT_ENTRIES: usize = 3;
+const REPORT_TAIL_ENTRIES: usize = 3;
 const MAX_CODE_BYTES: usize = 64;
 const MAX_DETAIL_BYTES: usize = 240;
 const MAX_HYDRATE_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -59,11 +62,38 @@ impl DiagnosticEventKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    #[default]
+    Info,
+    Warn,
+    Error,
+    Fatal,
+}
+
+impl DiagnosticSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::Fatal => "fatal",
+        }
+    }
+
+    pub fn is_problem(self) -> bool {
+        !matches!(self, Self::Info)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticEntry {
     pub ts_ms: u64,
     pub kind: DiagnosticEventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<DiagnosticSeverity>,
     pub code: String,
     pub detail: String,
 }
@@ -72,12 +102,17 @@ impl DiagnosticEntry {
     fn approx_bytes(&self) -> usize {
         32 + self.code.len() + self.detail.len()
     }
+
+    fn effective_severity(&self) -> DiagnosticSeverity {
+        self.severity
+            .unwrap_or_else(|| classify_severity(self.kind, &self.code, &self.detail))
+    }
 }
 
-fn is_crash_entry(entry: &DiagnosticEntry) -> bool {
-    match entry.kind {
+fn is_crash_code(kind: DiagnosticEventKind, code: &str) -> bool {
+    match kind {
         DiagnosticEventKind::AppLifecycle => matches!(
-            entry.code.as_str(),
+            code,
             "panic"
                 | "fatal_exit"
                 | "native_crash"
@@ -85,10 +120,163 @@ fn is_crash_entry(entry: &DiagnosticEntry) -> bool {
                 | "webview_process_failed"
         ),
         DiagnosticEventKind::Frontend => {
-            matches!(entry.code.as_str(), "react_crash" | "shell_startup_failed")
+            matches!(code, "react_crash" | "shell_startup_failed")
         }
         _ => false,
     }
+}
+
+fn is_crash_entry(entry: &DiagnosticEntry) -> bool {
+    is_crash_code(entry.kind, &entry.code)
+}
+
+fn is_noise_entry(entry: &DiagnosticEntry) -> bool {
+    (entry.kind == DiagnosticEventKind::PingBucket
+        && matches!(entry.code.as_str(), "ok_lt50" | "ok_lt150" | "ok_ge150"))
+        || (entry.kind == DiagnosticEventKind::Stream
+            && matches!(entry.code.as_str(), "op_start" | "op_ok")
+            && entry.detail.contains("focus"))
+}
+
+pub fn classify_severity(
+    kind: DiagnosticEventKind,
+    code: &str,
+    detail: &str,
+) -> DiagnosticSeverity {
+    if is_crash_code(kind, code) {
+        return DiagnosticSeverity::Fatal;
+    }
+    match kind {
+        DiagnosticEventKind::IceError | DiagnosticEventKind::SocketClose => {
+            return DiagnosticSeverity::Error;
+        }
+        DiagnosticEventKind::PingBucket => {
+            return match code {
+                "timeout" | "ping_timeout" | "ping_degraded" => DiagnosticSeverity::Warn,
+                _ => DiagnosticSeverity::Info,
+            };
+        }
+        DiagnosticEventKind::VoiceGrace => {
+            return DiagnosticSeverity::Warn;
+        }
+        DiagnosticEventKind::ConnState => match code {
+            "session_expired" | "force_logout" => return DiagnosticSeverity::Error,
+            "blip_grace" | "reconnecting" | "disconnected" | "offline" => {
+                return DiagnosticSeverity::Warn;
+            }
+            _ => {}
+        },
+        DiagnosticEventKind::ResumeResult => {
+            if code.contains("err")
+                || code.contains("fail")
+                || code.contains("timeout")
+                || code.contains("expired")
+                || detail.contains("err")
+                || detail.contains("fail")
+                || detail.contains("denied")
+                || detail.contains("rejected")
+            {
+                return DiagnosticSeverity::Error;
+            }
+            return DiagnosticSeverity::Info;
+        }
+        _ => {}
+    }
+    if code.ends_with("_err")
+        || code.ends_with("_error")
+        || code.ends_with("_failed")
+        || code.ends_with("_timeout")
+        || code.ends_with("_crash")
+        || code.ends_with("_panic")
+        || matches!(
+            code,
+            "window_error" | "unhandled_rejection" | "ws_close" | "startup_failed"
+        )
+    {
+        DiagnosticSeverity::Error
+    } else if (code == "chat_epoch_changed"
+        && (detail.contains("ignored") || detail.contains("backward")))
+        || code.contains("warn")
+        || code.contains("retry")
+        || code.contains("fallback")
+        || code.contains("degraded")
+        || code.contains("dropped")
+        || code.contains("stale")
+        || code.contains("timeout")
+    {
+        DiagnosticSeverity::Warn
+    } else {
+        DiagnosticSeverity::Info
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportEntry<'a> {
+    ts_ms: u64,
+    first_ts_ms: u64,
+    repeat: u32,
+    kind: DiagnosticEventKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    severity: Option<DiagnosticSeverity>,
+    code: &'a str,
+    detail: &'a str,
+}
+
+struct DeduplicatedRow {
+    entry: DiagnosticEntry,
+    first_ts_ms: u64,
+    repeat: u32,
+}
+
+impl DeduplicatedRow {
+    fn severity(&self) -> DiagnosticSeverity {
+        self.entry.effective_severity()
+    }
+
+    fn matches(&self, other: &DiagnosticEntry) -> bool {
+        self.entry.kind == other.kind
+            && self.entry.effective_severity() == other.effective_severity()
+            && self.entry.code == other.code
+            && self.entry.detail == other.detail
+    }
+
+    fn to_jsonl(&self) -> Option<String> {
+        if self.repeat <= 1 {
+            return serde_json::to_string(&self.entry).ok();
+        }
+        let grouped = ReportEntry {
+            ts_ms: self.entry.ts_ms,
+            first_ts_ms: self.first_ts_ms,
+            repeat: self.repeat,
+            kind: self.entry.kind,
+            severity: self.entry.severity,
+            code: &self.entry.code,
+            detail: &self.entry.detail,
+        };
+        serde_json::to_string(&grouped).ok()
+    }
+}
+
+fn try_select_row(
+    selected: &mut BTreeSet<usize>,
+    used_bytes: &mut usize,
+    serialized: &[String],
+    idx: usize,
+    max_entries: usize,
+    max_bytes: usize,
+) -> bool {
+    if selected.contains(&idx) || selected.len() >= max_entries {
+        return false;
+    }
+    let sep = usize::from(!selected.is_empty());
+    let needed = serialized[idx].len().saturating_add(sep);
+    if used_bytes.saturating_add(needed) > max_bytes {
+        return false;
+    }
+    selected.insert(idx);
+    *used_bytes = used_bytes.saturating_add(needed);
+    true
 }
 
 fn push_bounded(
@@ -135,6 +323,9 @@ fn load_persisted_entries(dir: &Path, max_bytes: usize) -> (VecDeque<DiagnosticE
             };
             parsed.code = sanitize(&parsed.code, MAX_CODE_BYTES);
             parsed.detail = sanitize(&parsed.detail, MAX_DETAIL_BYTES);
+            if parsed.severity.is_none() {
+                parsed.severity = Some(classify_severity(parsed.kind, &parsed.code, &parsed.detail));
+            }
             push_bounded(&mut entries, &mut bytes_used, max_bytes, parsed);
         }
     }
@@ -303,14 +494,20 @@ impl FlightRecorder {
                 if has_terminal_marker {
                     return None;
                 }
-                state.entries.back().map(|last| {
-                    format!(
-                        "last_ts={} last_kind={} last_code={}",
-                        last.ts_ms,
-                        last.kind.as_str(),
-                        last.code
-                    )
-                })
+                state
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|entry| !is_noise_entry(entry))
+                    .or_else(|| state.entries.back())
+                    .map(|last| {
+                        format!(
+                            "last_ts={} last_kind={} last_code={}",
+                            last.ts_ms,
+                            last.kind.as_str(),
+                            last.code
+                        )
+                    })
             })
         };
         if let Some(detail) = unclean_detail {
@@ -335,11 +532,14 @@ impl FlightRecorder {
         let ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_millis() as u64);
+        let cleaned_code = sanitize(code, MAX_CODE_BYTES);
+        let cleaned_detail = sanitize(detail, MAX_DETAIL_BYTES);
         let entry = DiagnosticEntry {
             ts_ms,
             kind,
-            code: sanitize(code, MAX_CODE_BYTES),
-            detail: sanitize(detail, MAX_DETAIL_BYTES),
+            severity: Some(classify_severity(kind, &cleaned_code, &cleaned_detail)),
+            code: cleaned_code,
+            detail: cleaned_detail,
         };
         {
             let Ok(mut state) = self.state.lock() else {
@@ -403,78 +603,144 @@ impl FlightRecorder {
         if state.entries.is_empty() || max_entries == 0 || max_bytes == 0 {
             return String::new();
         }
-        let mut tail_lines = Vec::new();
-        let mut tail_total = 0usize;
-        let mut earliest_tail_idx = state.entries.len();
-        for (idx, entry) in state.entries.iter().enumerate().rev() {
-            if tail_lines.len() >= max_entries {
-                break;
-            }
-            let Ok(line) = serde_json::to_string(entry) else {
+        let mut rows: Vec<DeduplicatedRow> = Vec::new();
+        for entry in state.entries.iter().filter(|entry| !is_noise_entry(entry)) {
+            if let Some(last) = rows.last_mut().filter(|last| last.matches(entry)) {
+                last.entry.ts_ms = entry.ts_ms;
+                last.repeat = last.repeat.saturating_add(1);
                 continue;
-            };
-            let needed = line.len() + usize::from(!tail_lines.is_empty());
-            if tail_total + needed > max_bytes {
-                break;
             }
-            tail_total += needed;
-            earliest_tail_idx = idx;
-            tail_lines.push(line);
+            rows.push(DeduplicatedRow {
+                first_ts_ms: entry.ts_ms,
+                entry: entry.clone(),
+                repeat: 1,
+            });
         }
-        let older_crash_idx = state
-            .entries
+        if rows.is_empty() {
+            return String::new();
+        }
+        let serialized: Vec<String> = rows
             .iter()
-            .take(earliest_tail_idx)
-            .rposition(is_crash_entry);
-        let Some(crash_idx) = older_crash_idx else {
-            tail_lines.reverse();
-            return tail_lines.join("\n");
-        };
-        let crash_budget_bytes = (max_bytes / 3).min(12 * 1024);
-        let crash_budget_entries = (max_entries / 4).min(60).max(1);
-        let mut crash_lines = Vec::new();
-        let mut crash_total = 0usize;
-        for idx in (0..=crash_idx).rev() {
-            if crash_lines.len() >= crash_budget_entries {
-                break;
-            }
-            let Ok(line) = serde_json::to_string(&state.entries[idx]) else {
-                continue;
-            };
-            let needed = line.len() + usize::from(!crash_lines.is_empty());
-            if crash_total + needed > crash_budget_bytes {
-                if crash_lines.is_empty() && line.len() <= max_bytes {
-                    crash_total = line.len();
-                    crash_lines.push(line);
+            .filter_map(DeduplicatedRow::to_jsonl)
+            .collect();
+        if serialized.len() != rows.len() {
+            return String::new();
+        }
+        let has_problems = rows.iter().any(|row| row.severity().is_problem());
+        let mut selected = BTreeSet::new();
+        let mut used_bytes = 0usize;
+        if !has_problems {
+            let cap = max_entries.min(REPORT_FALLBACK_MAX_ENTRIES);
+            for idx in (0..rows.len()).rev() {
+                if selected.len() >= cap {
+                    break;
                 }
-                break;
+                if !try_select_row(&mut selected, &mut used_bytes, &serialized, idx, cap, max_bytes)
+                {
+                    break;
+                }
             }
-            crash_total += needed;
-            crash_lines.push(line);
+        } else {
+            if let Some(crash_idx) = rows.iter().rposition(|row| is_crash_entry(&row.entry)) {
+                try_select_row(
+                    &mut selected,
+                    &mut used_bytes,
+                    &serialized,
+                    crash_idx,
+                    max_entries,
+                    max_bytes,
+                );
+                let start = crash_idx.saturating_sub(REPORT_PRE_CONTEXT_ENTRIES);
+                for ctx_idx in (start..crash_idx).rev() {
+                    try_select_row(
+                        &mut selected,
+                        &mut used_bytes,
+                        &serialized,
+                        ctx_idx,
+                        max_entries,
+                        max_bytes,
+                    );
+                }
+            }
+            if let Some(start_idx) = rows.iter().rposition(|row| {
+                row.entry.kind == DiagnosticEventKind::AppLifecycle
+                    && row.entry.code == "process_start"
+            }) {
+                try_select_row(
+                    &mut selected,
+                    &mut used_bytes,
+                    &serialized,
+                    start_idx,
+                    max_entries,
+                    max_bytes,
+                );
+            }
+            for idx in (0..rows.len()).rev() {
+                if matches!(
+                    rows[idx].severity(),
+                    DiagnosticSeverity::Fatal | DiagnosticSeverity::Error
+                ) {
+                    try_select_row(
+                        &mut selected,
+                        &mut used_bytes,
+                        &serialized,
+                        idx,
+                        max_entries,
+                        max_bytes,
+                    );
+                }
+            }
+            for idx in (0..rows.len()).rev() {
+                if rows[idx].severity() == DiagnosticSeverity::Warn {
+                    try_select_row(
+                        &mut selected,
+                        &mut used_bytes,
+                        &serialized,
+                        idx,
+                        max_entries,
+                        max_bytes,
+                    );
+                }
+            }
+            let tail_start = rows.len().saturating_sub(REPORT_TAIL_ENTRIES);
+            for idx in (tail_start..rows.len()).rev() {
+                try_select_row(
+                    &mut selected,
+                    &mut used_bytes,
+                    &serialized,
+                    idx,
+                    max_entries,
+                    max_bytes,
+                );
+            }
+            let problem_indices: Vec<usize> = selected
+                .iter()
+                .copied()
+                .filter(|&idx| rows[idx].severity().is_problem())
+                .rev()
+                .collect();
+            for problem_idx in problem_indices {
+                if selected.len() >= max_entries {
+                    break;
+                }
+                let start = problem_idx.saturating_sub(REPORT_PRE_CONTEXT_ENTRIES);
+                for ctx_idx in (start..problem_idx).rev() {
+                    try_select_row(
+                        &mut selected,
+                        &mut used_bytes,
+                        &serialized,
+                        ctx_idx,
+                        max_entries,
+                        max_bytes,
+                    );
+                }
+            }
         }
-        crash_lines.reverse();
-        let remaining_entries = max_entries.saturating_sub(crash_lines.len());
-        let separator_byte = usize::from(!crash_lines.is_empty());
-        let remaining_bytes = max_bytes.saturating_sub(crash_total.saturating_add(separator_byte));
-        let mut recent_lines = Vec::new();
-        let mut recent_total = 0usize;
-        for idx in (crash_idx + 1..state.entries.len()).rev() {
-            if recent_lines.len() >= remaining_entries {
-                break;
-            }
-            let Ok(line) = serde_json::to_string(&state.entries[idx]) else {
-                continue;
-            };
-            let needed = line.len() + usize::from(!recent_lines.is_empty());
-            if recent_total + needed > remaining_bytes {
-                break;
-            }
-            recent_total += needed;
-            recent_lines.push(line);
-        }
-        recent_lines.reverse();
-        crash_lines.extend(recent_lines);
-        crash_lines.join("\n")
+        selected
+            .into_iter()
+            .map(|idx| serialized[idx].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub fn export_to_file(&self, dir: &Path) -> Result<PathBuf, std::io::Error> {
@@ -807,6 +1073,68 @@ mod tests {
         assert!(report.contains("before_crash"));
         assert!(report.contains("ACCESS_VIOLATION"));
         assert!(report.contains("after-079"));
+    }
+
+    #[test]
+    fn export_report_jsonl_filters_ping_noise_deduplicates_and_keeps_error_context() {
+        let recorder = FlightRecorder::with_capacity_bytes(64 * 1024);
+        recorder.record(DiagnosticEventKind::AppLifecycle, "process_start", "mode=hybrid");
+        recorder.record(DiagnosticEventKind::Hub, "connected", "signalr_ws_ready");
+        recorder.record(DiagnosticEventKind::Auth, "login_ok", "resume=false");
+        for _ in 0..300 {
+            recorder.record(DiagnosticEventKind::PingBucket, "ok_lt150", "control");
+        }
+        recorder.record(DiagnosticEventKind::Stream, "op_start", "kind=focus has_peer=false");
+        recorder.record(DiagnosticEventKind::Stream, "op_ok", "completion=focused");
+        for _ in 0..5 {
+            recorder.record(
+                DiagnosticEventKind::Hub,
+                "account_action_err",
+                "kind=resume-session code=network",
+            );
+        }
+        recorder.record(DiagnosticEventKind::Stream, "stream_interest_err", "stale-context");
+        for _ in 0..50 {
+            recorder.record(DiagnosticEventKind::PingBucket, "ok_lt50", "control");
+        }
+        let report = recorder.export_report_jsonl(REPORT_MAX_ENTRIES, REPORT_MAX_BYTES);
+        assert!(!report.contains("ok_lt150"));
+        assert!(!report.contains("ok_lt50"));
+        assert!(!report.contains("completion=focused"));
+        assert!(report.contains("process_start"));
+        assert!(report.contains("login_ok"));
+        assert!(report.contains("\"repeat\":5"));
+        assert!(report.contains("account_action_err"));
+        assert!(report.contains("stream_interest_err"));
+        assert!(report.lines().count() <= 10);
+    }
+
+    #[test]
+    fn export_report_jsonl_falls_back_to_recent_info_when_no_problems_exist() {
+        let recorder = FlightRecorder::with_capacity_bytes(16 * 1024);
+        recorder.record(DiagnosticEventKind::AppLifecycle, "process_start", "mode=hybrid");
+        recorder.record(DiagnosticEventKind::PingBucket, "ok_lt50", "control");
+        recorder.record(DiagnosticEventKind::Hub, "connected", "signalr_ws_ready");
+        let report = recorder.export_report_jsonl(REPORT_MAX_ENTRIES, REPORT_MAX_BYTES);
+        assert!(!report.contains("ok_lt50"));
+        assert!(report.contains("process_start"));
+        assert!(report.contains("connected"));
+    }
+
+    #[test]
+    fn reconcile_skips_ping_bucket_noise_for_unclean_exit_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        {
+            let first = FlightRecorder::with_capacity_bytes(16_384);
+            first.attach_file_sink_with_limit(temp.path().to_path_buf(), 4096).unwrap();
+            first.record(DiagnosticEventKind::AppLifecycle, "process_start", "session=1");
+            first.record(DiagnosticEventKind::Stream, "encoder_init", "nvenc");
+            first.record(DiagnosticEventKind::PingBucket, "ok_lt50", "control");
+        }
+        let second = FlightRecorder::with_capacity_bytes(16_384);
+        second.attach_file_sink_with_limit(temp.path().to_path_buf(), 4096).unwrap();
+        let detail = second.reconcile_previous_session(None).unwrap();
+        assert!(detail.contains("last_kind=stream last_code=encoder_init"));
     }
 
     #[test]

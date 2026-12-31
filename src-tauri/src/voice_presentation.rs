@@ -68,6 +68,31 @@ impl PresentationState {
                 };
                 self.accepted = id.is_empty() && self.call_id.is_some();
                 self.users.clone_from(users);
+                for member in &mut self.users {
+                    if member.avatar_base64.is_none() {
+                        if let Some(existing) = std::iter::once(&account.user)
+                            .chain(account.friends.iter())
+                            .chain(account.requests.iter())
+                            .chain(account.channel_users.values().flatten())
+                            .chain(account.call_user.iter())
+                            .find(|candidate| {
+                                candidate.id == member.id && candidate.avatar_base64.is_some()
+                            })
+                        {
+                            let hash_matches = match (&member.avatar_hash, &existing.avatar_hash) {
+                                (None, _) => false,
+                                (Some(incoming), Some(cached)) => incoming == cached,
+                                (Some(_), None) => false,
+                            };
+                            if hash_matches {
+                                member.avatar_base64.clone_from(&existing.avatar_base64);
+                                if member.avatar_hash.is_none() {
+                                    member.avatar_hash.clone_from(&existing.avatar_hash);
+                                }
+                            }
+                        }
+                    }
+                }
                 self.incoming = None;
             }
             UiEvent::Calling(id) => {

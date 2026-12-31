@@ -139,15 +139,18 @@ async fn pipelined_window_requires_exact_ordered_receipts_and_bounds_in_flight_f
     let begin_header = header();
     let mut chunk = header();
     chunk.kind = "file-chunk".into();
-    let permit = credits.begin(&begin_header, 12).unwrap();
+    let chunk_count = MAX_INFLIGHT - 1;
+    let total_size = (chunk_count as u64) * 4;
+    let permit = credits.begin(&begin_header, total_size).unwrap();
     let begin_wait = permit.expect_pipelined(&begin_header, 0).unwrap();
-    let mut frames = Vec::new();
-    let mut waits = Vec::new();
-    for offset in [0_u64, 4, 8] {
-        chunk.offset = Some(offset);
+    let mut frames = Vec::with_capacity(chunk_count);
+    let mut waits = Vec::with_capacity(chunk_count);
+    for index in 0..chunk_count {
+        chunk.offset = Some((index as u64) * 4);
         frames.push(receipt(&permit, &chunk, 4));
         waits.push(permit.expect_pipelined(&chunk, 4).unwrap());
     }
+    chunk.offset = Some(total_size);
     assert!(permit.expect_pipelined(&chunk, 4).is_err());
     assert!(permit.expect(&chunk, 4).is_err());
     let stop = CancellationToken::new();

@@ -555,6 +555,26 @@ impl AudioPreferences {
         }
     }
 
+    pub fn reattach_session(&self, owner: &str, hub: HubConnection) -> bool {
+        if owner.is_empty() || owner.len() > 4096 || !hub.is_connected() {
+            return false;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.owner.as_deref() != Some(owner) {
+            return false;
+        }
+        state.session_stop.cancel();
+        state.session_stop = CancellationToken::new();
+        state.epoch = state.epoch.wrapping_add(1);
+        state.editable = true;
+        state.session = Some(hub);
+        state.remote_result = None;
+        self.notify(&mut state);
+        true
+    }
+
     pub fn logout(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.session_stop.cancel();
@@ -965,5 +985,32 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         preferences.logout();
         assert!(!logout_waiter.await.unwrap());
+    }
+
+    #[test]
+    fn reattach_session_restores_remote_save_after_disconnect_and_preserves_dirty_edits() {
+        let preferences = AudioPreferences::new(&json!({}));
+        let (hub1, _rx1) = HubConnection::test_connected();
+        assert!(preferences.begin_session("owned", hub1, None));
+        assert!(preferences.edit("owned", "noiseSuppression", json!(false)));
+        preferences.disconnect();
+        assert!(preferences
+            .replace_for_save("owned", |current| current.edited("inputVolume", json!(120)))
+            .is_none());
+        assert!(preferences.edit("owned", "outputVolume", json!(135)));
+        let (hub2, _rx2) = HubConnection::test_connected();
+        let (closed, _rx3) = HubConnection::test_connected();
+        closed.close();
+        assert!(!preferences.reattach_session("owned", closed));
+        assert!(!preferences.reattach_session("other", hub2.clone()));
+        assert!(preferences.reattach_session("owned", hub2));
+        let (save, snapshot) = preferences
+            .replace_for_save("owned", |current| current.edited("inputVolume", json!(120)))
+            .expect("reattached session must accept saves");
+        assert_eq!(snapshot.input_volume, 120.0);
+        assert_eq!(snapshot.output_volume, 135.0);
+        assert!(!snapshot.noise_suppression);
+        assert!(save.epoch >= 3);
+        assert!(preferences.ticket().is_some());
     }
 }

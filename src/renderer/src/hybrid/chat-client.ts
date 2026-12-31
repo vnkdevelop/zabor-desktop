@@ -50,7 +50,8 @@ export function decodeChatView(value: unknown): ChatView {
         || typeof item.progress !== 'number' || !Number.isFinite(item.progress) || item.progress < 0 || item.progress > 1) throw invalid();
       file = { name: id(item.name), size, sha256: item.sha256, storedName: item.storedName as string | null,
         savedPath: item.savedPath as string | null, sourceAvailable: flag(item.sourceAvailable),
-        transferState: item.transferState as NonNullable<ChatMessage['file']>['transferState'], progress: item.progress };
+        transferState: item.transferState as NonNullable<ChatMessage['file']>['transferState'], progress: item.progress,
+        cacheCleared: item.cacheCleared === undefined ? false : flag(item.cacheCleared) };
     } else if (message.kind !== 'text' || message.file !== null) throw invalid();
     return { id: messageId, ownerId: owner, conversationId: peer, senderId: sender, targetId: target,
       kind: message.kind as ChatMessage['kind'], text: message.text, createdAt: integer(message.createdAt),

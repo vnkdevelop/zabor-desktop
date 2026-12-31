@@ -73,9 +73,22 @@ export const webrtc: Pick<typeof OriginalService, keyof typeof OriginalService> 
     if (isAudioFixture() && !Object.is(previous, next)) audioClient().setPeerVolume(id, value);
   },
   setUserVolumeRealtime: (id, value) => { if (isAudioFixture()) audioClient().setPeerVolume(id, value); },
-  setStreamVolumeRealtime: (id, value) => { void setNativeStreamVolume(id, value).catch(reportDesktopError); },
+  setStreamVolumeRealtime: (id, value) => {
+    const normalized = Math.round(Math.max(0, Math.min(200, Number.isFinite(value) ? value : 100)));
+    void setNativeStreamVolume(id, normalized).catch(error => {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code === 'stale-native-stream-source' || code === 'stale-native-stream-context') return;
+      reportDesktopError(error);
+    });
+  },
   updateRemoteStreamVolume: id => {
-    void setNativeStreamVolume(id, useAppStore.getState().streamVolumes[id] ?? 100).catch(reportDesktopError);
+    const raw = useAppStore.getState().streamVolumes[id] ?? 100;
+    const normalized = Math.round(Math.max(0, Math.min(200, Number.isFinite(raw) ? raw : 100)));
+    void setNativeStreamVolume(id, normalized).catch(error => {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code === 'stale-native-stream-source' || code === 'stale-native-stream-context') return;
+      reportDesktopError(error);
+    });
     refreshNativeStreamInterest();
   },
   isRelayOnlyIce: isNativeRelayOnly,

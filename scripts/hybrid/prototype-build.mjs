@@ -220,23 +220,18 @@ export function prototypeBuild(root, { nativeVideo = true, productionFrontend = 
           result = replaceBounded(result, '  const attemptAutoLogin = useCallback(async () => {', '\n  useEffect(() => { attemptAutoLoginRef.current =', '  const attemptAutoLogin = useCallback(async () => {\n    if (!isNativeAccount() || isLoggingOutRef.current) return;\n    if (autoLoginRetryTimerRef.current) { clearTimeout(autoLoginRetryTimerRef.current); autoLoginRetryTimerRef.current = null; }\n    autoLoginPendingRef.current = true;\n    setLoadingFadeOut(false); setAppLoading(true);\n    nativeStartupCancelRef.current?.();\n    nativeStartupCancelRef.current = startNativeStartup(' + nativeStartup + ');\n  }, [applySettings, t]);\n\n  useEffect(() => { attemptAutoLoginRef.current =');
         result = replaceOnce(result, '  useEffect(() => () => {\n    if (autoLoginRetryTimerRef.current) clearTimeout(autoLoginRetryTimerRef.current);\n  }, []);', '  useEffect(() => () => {\n    if (autoLoginRetryTimerRef.current) { clearTimeout(autoLoginRetryTimerRef.current); autoLoginRetryTimerRef.current = null; }\n    nativeStartupCancelRef.current?.(); nativeStartupCancelRef.current = null;\n  }, []);');
         result = replaceBounded(result, '  useEffect(() => {\n    const init = async () => {', '\n    init();\n  }, []);', '  useEffect(() => {\n    if (hasNativeStartup()) {\n      nativeStartupCancelRef.current = startNativeStartup(' + nativeStartup + ');\n      return () => { nativeStartupCancelRef.current?.(); nativeStartupCancelRef.current = null; };\n    }\n    initCompleteRef.current = true;\n    setLoadingFadeOut(true);\n    setAppLoading(false);\n  }, []);');
-        result = replaceOnce(result, "  const credentialsRef = useRef<{ login: string; password: string }>({ login: '', password: '' });", '  const nativePreUltraSettingsRef = useRef<Partial<AudioSettingsPayload> | null>(null);\n  const nativeStartupCancelRef = useRef<(() => void) | null>(null);');
+        result = replaceOnce(result, "  const credentialsRef = useRef<{ login: string; password: string }>({ login: '', password: '' });", '  const nativeStartupCancelRef = useRef<(() => void) | null>(null);');
         result = result.replace(/^\s*credentialsRef\.current = [^\n]+;\n/gm, '\n');
         if (result.includes('credentialsRef') || /windowControls\.(loadSession|saveSession|clearSession|wipeAppData)/.test(result)) throw new Error('Legacy credential persistence survived native UI transform');
-        result = replaceOnce(result, "    try { localStorage.removeItem('zabor_pre_ultra_low_settings'); } catch { }", '    nativePreUltraSettingsRef.current = null;');
+        result = replaceOnce(result, "    try { localStorage.removeItem('zabor_pre_ultra_low_settings'); } catch { }", '');
         result = replaceBounded(result, "    localStorage.removeItem('zabor_mic_calibrated');", "    localStorage.removeItem('zabor_ultra_low_latency');", '');
-        result = replaceOnce(result, "        const raw = localStorage.getItem('zabor_pre_ultra_low_settings');\n        const prev = raw ? JSON.parse(raw) : {};", '        const prev = { ...nativePreUltraSettingsRef.current };');
-        result = replaceOnce(result, "        localStorage.setItem('zabor_pre_ultra_low_settings', JSON.stringify(prev));", '        nativePreUltraSettingsRef.current = prev;');
-        result = replaceOnce(result, "        localStorage.setItem('zabor_pre_ultra_low_settings', JSON.stringify(prevSettings));", '        nativePreUltraSettingsRef.current = prevSettings;');
-        result = replaceOnce(result, "        const raw = localStorage.getItem('zabor_pre_ultra_low_settings');\n        if (raw) restored = { ...restored, ...JSON.parse(raw) };", '        if (nativePreUltraSettingsRef.current) restored = { ...restored, ...nativePreUltraSettingsRef.current };');
-        result = replaceOnce(result, "        localStorage.removeItem('zabor_pre_ultra_low_settings');", '        nativePreUltraSettingsRef.current = null;');
         if (/localStorage|sessionStorage/.test(result)) throw new Error('Legacy browser persistence survived native UI transform');
         const resetStart = result.indexOf('  const resetToDefaults = useCallback(() => {');
         const resetEnd = result.indexOf('\n  }, []);', resetStart);
         if (resetStart < 0 || resetEnd < 0) throw new Error('Original reset-to-defaults boundary changed');
         const reset = result.slice(resetStart, resetEnd);
         let presentationReset = reset;
-        for (const call of ['setNoiseSuppression(true)', 'setEchoCancellationEnabled(true)', 'setSpeechAnalyzerEnabled(false)', "setSmartNoiseModel('rnnoise')", 'setSuppressionStrength(15)', 'setUltraLowLatency(false)', "setInputDevice('default')", "setOutputDevice('default')"]) {
+        for (const call of ['setNoiseSuppression(true)', 'setEchoCancellationEnabled(false)', 'setSpeechAnalyzerEnabled(false)', "setSmartNoiseModel('rnnoise')", 'setSuppressionStrength(15)', 'setUltraLowLatency(false)', "setInputDevice('default')", "setOutputDevice('default')"]) {
           presentationReset = replaceOnce(presentationReset, `webrtc.${call};`, `if (!isNativeAccount()) webrtc.${call};`);
         }
         result = replaceOnce(result, reset, presentationReset);

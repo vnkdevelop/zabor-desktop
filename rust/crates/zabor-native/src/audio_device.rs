@@ -1010,21 +1010,21 @@ impl DeviceStream {
                 let block_align = (active_fmt.get_blockalign() as usize).max(native_ch * native_bps);
                 let period_frames = period.unwrap_or(480).max(1);
                 let mut target_padding = if low_latency {
-                    capacity.min(period_frames.saturating_add(24))
+                    capacity.min(period_frames.saturating_add(96))
                 } else {
                     capacity.min(period_frames.saturating_add(period_frames / 2).max(480))
                 };
                 let period_us =
                     ((period_frames as u64 * 1_000_000) / u64::from(native_rate.max(1))) as u32;
-                let late_timer = if low_latency && period_us >= 3_000 {
+                let late_timer = if low_latency && period_us >= 3_500 {
                     zabor_desktop_platform::mmcss::HighResWaitableTimer::new()
                 } else {
                     None
                 };
-                let max_late_write_us = period_us.saturating_sub(1_200);
+                let max_late_write_us = period_us.saturating_sub(2_500);
                 let mut adaptive_ceiling_us = max_late_write_us;
                 let mut late_write_us = if late_timer.is_some() {
-                    period_us.saturating_sub(2_000).min(max_late_write_us)
+                    period_us.saturating_sub(3_000).min(max_late_write_us)
                 } else {
                     0
                 };

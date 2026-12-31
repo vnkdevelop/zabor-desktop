@@ -724,7 +724,11 @@ export const signalRService: Pick<typeof OriginalService, keyof typeof OriginalS
   stopStream: () => stopNativeCapture(),
   loadAudioSettings: () => client().loadAudioSettings().then(presentAudioSettings),
   saveAudioSettings: settings => client().saveAudioSettings(settings).catch(error => {
-    if (error instanceof Error && error.message === 'account-settings-cancelled') return;
+    if (error instanceof Error && (
+      error.message === 'account-settings-cancelled'
+      || error.message === 'account-settings-unavailable'
+      || error.message === 'account-settings-save-failed'
+    )) return;
     showNativeSystemToast(i18n.t('common.error'));
   }),
   isConnected: () => account?.isConnected() ?? false,

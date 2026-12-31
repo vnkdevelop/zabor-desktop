@@ -77,6 +77,125 @@ impl NativeAudio {
                 capture_voice: AtomicU64::new(0),
                 stop: worker_stop.clone(),
             });
+            let (mut hq_tx, mut hq_rx) = RingBuffer::<DspWorkItem>::new(16);
+            let microphone_controls = controls.clone();
+            let processor_retry = Arc::new(ProcessorRetry::new(worker_stop.clone()));
+            let dsp_retry = processor_retry.clone();
+            let microphone_mix = mixer.clone();
+            let microphone_source = source.clone();
+            let dsp_flow = flow.clone();
+            let dsp_stop = worker_stop.clone();
+            let log_dir = std::env::var_os("LOCALAPPDATA")
+                .map(|p| std::path::PathBuf::from(p).join("zabor-desktop-hybrid").join("logs"))
+                .unwrap_or_else(|| std::env::temp_dir().join("zabor-audio-diagnostics"));
+            let logger = RotatingLogger::new(log_dir.join("audio_pipeline.log")).ok();
+            let (dsp_ready_tx, dsp_ready_rx) = std::sync::mpsc::sync_channel(1);
+            let dsp_thread = std::thread::Builder::new()
+                .name("zabor-dsp".into())
+                .stack_size(16 * 1024 * 1024)
+                .spawn(move || {
+                    let _mmcss = zabor_desktop_platform::mmcss::MmcssGuard::pro_audio();
+                    let mut dsp_processor =
+                        match MicProcessor::new(microphone_controls.clone(), microphone_mix.clone())
+                        {
+                            Ok(processor) => processor,
+                            Err(_) => {
+                                let _ = dsp_ready_tx.send(false);
+                                return;
+                            }
+                        };
+                    let dsp_submit = MicSubmission::new(
+                        microphone_source.clone(),
+                        microphone_controls.clone(),
+                        dsp_stop.clone(),
+                    );
+                    let _ = dsp_ready_tx.send(true);
+                    let mut last_log = Instant::now();
+                    if let Some(log) = &logger {
+                        let _ = log.log(&format!(
+                            "audio_session_start {:?}",
+                            microphone_controls.diagnostics_snapshot()
+                        ));
+                    }
+                    while !dsp_stop.is_cancelled() {
+                        let recovery = dsp_retry.take();
+                        if let Some(ready) = &recovery {
+                            let ok = dsp_processor.rebuild().is_ok() && !dsp_stop.is_cancelled();
+                            ready.send_replace(Some(
+                                ok && !microphone_controls
+                                    .processor_failed
+                                    .load(Ordering::Acquire),
+                            ));
+                        }
+                        let mut dropped_backlog = false;
+                        while hq_rx.slots() > 4 {
+                            if hq_rx.pop().is_ok() {
+                                dropped_backlog = true;
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Ok(mut item) = hq_rx.pop() {
+                            if dropped_backlog {
+                                item.gap = true;
+                            }
+                            let wait_us = item
+                                .at
+                                .elapsed()
+                                .as_micros()
+                                .min(u128::from(u32::MAX)) as u32;
+                            microphone_controls
+                                .diagnostics_dsp_queue_wait_us
+                                .store(wait_us, Ordering::Release);
+                            if dsp_flow
+                                .capture(
+                                    &mut dsp_processor,
+                                    &dsp_submit,
+                                    CaptureInput {
+                                        samples: &item.samples[..item.len],
+                                        channels: item.channels,
+                                        gap: item.gap,
+                                    },
+                                    item.at,
+                                )
+                                .is_err()
+                            {
+                                dsp_stop.cancel();
+                                break;
+                            }
+                        } else {
+                            std::thread::park_timeout(Duration::from_millis(10));
+                        }
+                        if last_log.elapsed() >= Duration::from_secs(30) {
+                            last_log = Instant::now();
+                            if let Some(log) = &logger {
+                                let _ = log.log(&format!(
+                                    "audio_diag {:?}",
+                                    microphone_controls.diagnostics_snapshot()
+                                ));
+                            }
+                        }
+                    }
+                })
+                .map_err(|_| MediaError::Microphone)?;
+            struct DspThreadGuard {
+                handle: Option<JoinHandle<()>>,
+                stop: CancellationToken,
+            }
+            impl Drop for DspThreadGuard {
+                fn drop(&mut self) {
+                    if let Some(handle) = self.handle.take() {
+                        self.stop.cancel();
+                        handle.thread().unpark();
+                        let _ = handle.join();
+                    }
+                }
+            }
+            let dsp_thread_handle = dsp_thread.thread().clone();
+            let mut dsp_guard = DspThreadGuard {
+                handle: Some(dsp_thread),
+                stop: worker_stop.clone(),
+            };
             let render_mix = mixer.clone();
             let render_controls = controls.clone();
             let render_flow = flow.clone();
@@ -188,111 +307,6 @@ impl NativeAudio {
                 worker_stop.child_token(),
             )
             .map_err(|_| MediaError::Microphone)?;
-            let (mut hq_tx, mut hq_rx) = RingBuffer::<DspWorkItem>::new(16);
-            let microphone_controls = controls.clone();
-            let processor_retry = Arc::new(ProcessorRetry::new(worker_stop.clone()));
-            let dsp_retry = processor_retry.clone();
-            let microphone_mix = mixer.clone();
-            let microphone_source = source.clone();
-            let dsp_flow = flow.clone();
-            let dsp_stop = worker_stop.clone();
-            let log_dir = std::env::var_os("LOCALAPPDATA")
-                .map(|p| std::path::PathBuf::from(p).join("zabor-desktop-hybrid").join("logs"))
-                .unwrap_or_else(|| std::env::temp_dir().join("zabor-audio-diagnostics"));
-            let logger = RotatingLogger::new(log_dir.join("audio_pipeline.log")).ok();
-            let (dsp_ready_tx, dsp_ready_rx) = std::sync::mpsc::sync_channel(1);
-            let dsp_thread = std::thread::Builder::new()
-                .name("zabor-dsp".into())
-                .stack_size(16 * 1024 * 1024)
-                .spawn(move || {
-                    let _mmcss = zabor_desktop_platform::mmcss::MmcssGuard::pro_audio();
-                    let mut dsp_processor =
-                        match MicProcessor::new(microphone_controls.clone(), microphone_mix.clone())
-                        {
-                            Ok(processor) => processor,
-                            Err(_) => {
-                                let _ = dsp_ready_tx.send(false);
-                                return;
-                            }
-                        };
-                    let dsp_submit = MicSubmission::new(
-                        microphone_source.clone(),
-                        microphone_controls.clone(),
-                        dsp_stop.clone(),
-                    );
-                    let _ = dsp_ready_tx.send(true);
-                    let mut last_log = Instant::now();
-                    if let Some(log) = &logger {
-                        let _ = log.log(&format!(
-                            "audio_session_start {:?}",
-                            microphone_controls.diagnostics_snapshot()
-                        ));
-                    }
-                    while !dsp_stop.is_cancelled() {
-                        let recovery = dsp_retry.take();
-                        if let Some(ready) = &recovery {
-                            let ok = dsp_processor.rebuild().is_ok() && !dsp_stop.is_cancelled();
-                            ready.send_replace(Some(
-                                ok && !microphone_controls
-                                    .processor_failed
-                                    .load(Ordering::Acquire),
-                            ));
-                        }
-                        let mut dropped_backlog = false;
-                        while hq_rx.slots() > 4 {
-                            if hq_rx.pop().is_ok() {
-                                dropped_backlog = true;
-                            } else {
-                                break;
-                            }
-                        }
-                        if let Ok(mut item) = hq_rx.pop() {
-                            if dropped_backlog {
-                                item.gap = true;
-                            }
-                            let wait_us = item
-                                .at
-                                .elapsed()
-                                .as_micros()
-                                .min(u128::from(u32::MAX)) as u32;
-                            microphone_controls
-                                .diagnostics_dsp_queue_wait_us
-                                .store(wait_us, Ordering::Release);
-                            if dsp_flow
-                                .capture(
-                                    &mut dsp_processor,
-                                    &dsp_submit,
-                                    CaptureInput {
-                                        samples: &item.samples[..item.len],
-                                        channels: item.channels,
-                                        gap: item.gap,
-                                    },
-                                    item.at,
-                                )
-                                .is_err()
-                            {
-                                dsp_stop.cancel();
-                                break;
-                            }
-                        } else {
-                            std::thread::park_timeout(Duration::from_millis(10));
-                        }
-                        if last_log.elapsed() >= Duration::from_secs(30) {
-                            last_log = Instant::now();
-                            if let Some(log) = &logger {
-                                let _ = log.log(&format!(
-                                    "audio_diag {:?}",
-                                    microphone_controls.diagnostics_snapshot()
-                                ));
-                            }
-                        }
-                    }
-                })
-                .map_err(|_| MediaError::Microphone)?;
-            if !matches!(dsp_ready_rx.recv_timeout(Duration::from_secs(15)), Ok(true)) {
-                return Err(MediaError::Microphone);
-            }
-            let dsp_thread_handle = dsp_thread.thread().clone();
             let capture_controls = controls.clone();
             let capture_mix = mixer.clone();
             let capture_source = source.clone();
@@ -432,9 +446,13 @@ impl NativeAudio {
                 worker_stop.child_token(),
             )
             .map_err(|_| MediaError::Microphone)?;
+            if !matches!(dsp_ready_rx.recv_timeout(Duration::from_secs(15)), Ok(true)) {
+                return Err(MediaError::Microphone);
+            }
             if worker_stop.is_cancelled() {
                 return Err(MediaError::Microphone);
             }
+            let dsp_thread = dsp_guard.handle.take().ok_or(MediaError::Microphone)?;
             Ok(Self {
                 source,
                 mixer,

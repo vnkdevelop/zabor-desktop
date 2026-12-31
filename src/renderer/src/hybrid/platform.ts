@@ -180,23 +180,6 @@ export async function installPlatform(info: PlatformInfo, listenAccount?: (chang
   const updateInstalling = new Set<() => void>();
   let previousUpdate: UpdateSnapshot | null = null;
   let unlistenUpdates: () => void = () => undefined;
-  if (updater) {
-    unlistenUpdates = await window.__TAURI__.event.listen<UpdateSnapshot>('hybrid-standard-update-state', event => {
-      if (disposed) return;
-      const state = event.payload;
-      if (!state || !['idle', 'available', 'downloading', 'downloaded', 'installing', 'error'].includes(state.status)) return;
-      if (state.status === 'available' && state.updateInfo && (previousUpdate?.status !== 'available' || previousUpdate.updateInfo?.version !== state.updateInfo.version)) {
-        for (const listener of updateAvailable) listener(state.updateInfo);
-      }
-      if (state.status === 'downloading' && state.progress) for (const listener of updateProgress) listener(state.progress);
-      if (state.status === 'downloaded' && previousUpdate?.status !== 'downloaded') for (const listener of updateDownloaded) listener({ filePath: 'hybrid-native:staged-installer' });
-      if (state.status === 'installing' && previousUpdate?.status !== 'installing') for (const listener of updateInstalling) listener();
-      if (state.status === 'error' && state.error && (previousUpdate?.status !== 'error' || previousUpdate.error !== state.error)) {
-        for (const listener of updateErrors) listener(state.error);
-      }
-      previousUpdate = state;
-    });
-  }
   let revision = 0;
   let beforeQuitRequest = 0;
   let refreshing: Promise<void> | null = null;
@@ -271,29 +254,56 @@ export async function installPlatform(info: PlatformInfo, listenAccount?: (chang
     if (typeof result !== 'boolean' || enabled !== undefined && result !== true) throw new Error('account-protocol-invalid');
     return result;
   };
-  let unlisten: () => void;
-  try {
-    unlisten = await window.__TAURI__.event.listen<boolean>('probe-window-minimized', event => {
-      if (!disposed && typeof event.payload === 'boolean') { revision++; setMinimized(event.payload); }
+  const listenTasks: Array<{ assign: (unsubscribe: () => void) => void; task: Promise<() => void> }> = [];
+  let unlisten: () => void = () => undefined;
+  let unlistenHidden: () => void = () => undefined;
+  if (updater) {
+    listenTasks.push({
+      assign: unsubscribe => { unlistenUpdates = unsubscribe; },
+      task: window.__TAURI__.event.listen<UpdateSnapshot>('hybrid-standard-update-state', event => {
+        if (disposed) return;
+        const state = event.payload;
+        if (!state || !['idle', 'available', 'downloading', 'downloaded', 'installing', 'error'].includes(state.status)) return;
+        if (state.status === 'available' && state.updateInfo && (previousUpdate?.status !== 'available' || previousUpdate.updateInfo?.version !== state.updateInfo.version)) {
+          for (const listener of updateAvailable) listener(state.updateInfo);
+        }
+        if (state.status === 'downloading' && state.progress) for (const listener of updateProgress) listener(state.progress);
+        if (state.status === 'downloaded' && previousUpdate?.status !== 'downloaded') for (const listener of updateDownloaded) listener({ filePath: 'hybrid-native:staged-installer' });
+        if (state.status === 'installing' && previousUpdate?.status !== 'installing') for (const listener of updateInstalling) listener();
+        if (state.status === 'error' && state.error && (previousUpdate?.status !== 'error' || previousUpdate.error !== state.error)) {
+          for (const listener of updateErrors) listener(state.error);
+        }
+        previousUpdate = state;
+      })
     });
-  } catch (error) { disposed = true; unlistenUpdates(); updater?.dispose(); desktop?.dispose(); throw error; }
-  let unlistenHidden: () => void;
-  try {
-    unlistenHidden = await window.__TAURI__.event.listen<boolean>('probe-window-hidden', event => {
+  }
+  listenTasks.push({
+    assign: unsubscribe => { unlisten = unsubscribe; },
+    task: window.__TAURI__.event.listen<boolean>('probe-window-minimized', event => {
+      if (!disposed && typeof event.payload === 'boolean') { revision++; setMinimized(event.payload); }
+    })
+  });
+  listenTasks.push({
+    assign: unsubscribe => { unlistenHidden = unsubscribe; },
+    task: window.__TAURI__.event.listen<boolean>('probe-window-hidden', event => {
       if (disposed || typeof event.payload !== 'boolean' || nativeHidden === event.payload) return;
       nativeHidden = event.payload;
       for (const listener of visibilityListeners) listener();
-    });
-  } catch (error) { disposed = true; unlisten(); unlistenUpdates(); updater?.dispose(); desktop?.dispose(); throw error; }
+    })
+  });
   if (desktopEnabled) {
-    try {
-      desktopUnlisteners.push(await window.__TAURI__.event.listen<unknown>('hybrid-desktop-visibility', event => {
+    listenTasks.push({
+      assign: unsubscribe => { desktopUnlisteners.push(unsubscribe); },
+      task: window.__TAURI__.event.listen<unknown>('hybrid-desktop-visibility', event => {
         if (disposed || !desktop || !desktopRecord(event.payload, ['generation', 'hidden'])
           || event.payload.generation !== info.desktop!.generation || typeof event.payload.hidden !== 'boolean') return;
         desktopHidden = event.payload.hidden;
         for (const listener of visibilityListeners) listener();
-      }));
-      desktopUnlisteners.push(await window.__TAURI__.event.listen<unknown>('hybrid-desktop-before-quit', event => {
+      })
+    });
+    listenTasks.push({
+      assign: unsubscribe => { desktopUnlisteners.push(unsubscribe); },
+      task: window.__TAURI__.event.listen<unknown>('hybrid-desktop-before-quit', event => {
         const payload = event.payload;
         if (disposed || !desktopRecord(payload, ['generation', 'request']) || payload.generation !== info.desktop!.generation
           || !Number.isInteger(payload.request) || (payload.request as number) <= beforeQuitRequest
@@ -312,17 +322,25 @@ export async function installPlatform(info: PlatformInfo, listenAccount?: (chang
           await original.beforeQuitFailed(payload.request as number).catch(() => undefined);
           if (!disposed && original === desktop) reportDesktopError(error);
         });
-      }));
-    } catch (error) {
-      disposed = true;
-      for (const unsubscribe of desktopUnlisteners) unsubscribe();
-      unlisten();
-      unlistenHidden();
-      desktop?.dispose();
-      updater?.dispose();
-      unlistenUpdates();
-      throw error;
-    }
+      })
+    });
+  }
+  const listenResults = await Promise.allSettled(listenTasks.map(entry => entry.task));
+  let listenError: unknown;
+  for (let index = 0; index < listenResults.length; index++) {
+    const result = listenResults[index];
+    if (result.status === 'fulfilled') listenTasks[index].assign(result.value);
+    else if (listenError === undefined) listenError = result.reason;
+  }
+  if (listenError !== undefined) {
+    disposed = true;
+    for (const unsubscribe of desktopUnlisteners) unsubscribe();
+    unlisten();
+    unlistenHidden();
+    desktop?.dispose();
+    updater?.dispose();
+    unlistenUpdates();
+    throw listenError;
   }
   await refresh();
   const action = (value: string) => {

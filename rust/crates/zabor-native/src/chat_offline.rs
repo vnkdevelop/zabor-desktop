@@ -119,10 +119,11 @@ pub struct OfflineOutboxItem {
     pub kind: &'static str,
     pub plaintext: String,
     pub message_id: Option<String>,
+    pub read_sequence: Option<i64>,
 }
 
 pub fn valid_kind(kind: &str) -> bool {
-    matches!(kind, "message" | "message-delete" | "file-delete" | "clear" | "file-meta")
+    matches!(kind, "message" | "message-delete" | "file-delete" | "clear" | "file-meta" | "read-through")
 }
 
 pub fn encrypt_offline_envelope(
@@ -225,13 +226,14 @@ pub fn decrypt_offline_envelope(
     Ok(plaintext)
 }
 
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[derive(Default)]
 pub struct OfflineBatchOutcome {
     pub tombstones_applied: usize,
     pub messages_applied: usize,
     pub acked_ids: Vec<String>,
     pub poison_ids: Vec<String>,
     pub deferred_ids: Vec<String>,
+    pub reply_packets: Vec<crate::chat::OutboundPacket>,
 }
 
 impl OfflineBatchOutcome {
@@ -319,13 +321,14 @@ pub fn apply_offline_envelopes(
             .find(|envelope| envelope.id == id)
             .map(|envelope| envelope.sender_id.clone())
             .unwrap_or_default();
-        match engine.apply_offline_packet(&envelope_sender, packet, now) {
-            Ok(()) => {
+        match engine.apply_offline_packet_with_replies(&envelope_sender, packet, now) {
+            Ok(replies) => {
                 if is_message {
                     outcome.messages_applied += 1;
                 } else {
                     outcome.tombstones_applied += 1;
                 }
+                outcome.reply_packets.extend(replies);
                 outcome.acked_ids.push(id);
             }
             Err(error) => {
@@ -372,6 +375,7 @@ pub fn offline_outbox_items(
             kind: "clear",
             plaintext: json!({"type":"clear","clearedThroughSequence":cleared}).to_string(),
             message_id: None,
+            read_sequence: None,
         });
     }
     let deleted_messages = engine
@@ -384,6 +388,7 @@ pub fn offline_outbox_items(
             kind: "message-delete",
             plaintext: json!({"type":"message-delete","messageId":id}).to_string(),
             message_id: None,
+            read_sequence: None,
         });
     }
     let deleted_files = engine
@@ -396,6 +401,7 @@ pub fn offline_outbox_items(
             kind: "file-delete",
             plaintext: json!({"type":"file-delete","messageId":id}).to_string(),
             message_id: None,
+            read_sequence: None,
         });
     }
     for message in engine.messages(peer, now)? {
@@ -429,6 +435,17 @@ pub fn offline_outbox_items(
             kind,
             plaintext: plaintext.to_string(),
             message_id: Some(message.id),
+            read_sequence: None,
+        });
+    }
+    if let Some(read_seq) = engine.pending_offline_read_sequence(peer, now)? {
+        let raw = read_seq.to_string();
+        items.push(OfflineOutboxItem {
+            envelope_id: digest_envelope_id("r", &[owner, peer, &raw]),
+            kind: "read-through",
+            plaintext: json!({"type":"read-through","sequence":read_seq}).to_string(),
+            message_id: None,
+            read_sequence: Some(read_seq),
         });
     }
     Ok(items)
@@ -490,7 +507,7 @@ impl ChatSyncCoordinator {
                 peer: None,
                 due_ms: now_ms.saturating_add(jitter_ms(seed)),
             }),
-            SyncTrigger::PeerJoined(peer) | SyncTrigger::EnvelopeAvailable(peer) => {
+            SyncTrigger::PeerJoined(peer) => {
                 let key = (self.epoch.clone(), peer.clone());
                 if self.inflight.contains(&key) || self.pending.contains(&key) {
                     return None;
@@ -504,6 +521,22 @@ impl ChatSyncCoordinator {
                     epoch: self.epoch.clone(),
                     peer: Some(peer),
                     due_ms: now_ms.saturating_add(jitter_ms(seed)),
+                })
+            }
+            SyncTrigger::EnvelopeAvailable(peer) => {
+                let key = (self.epoch.clone(), peer.clone());
+                if self.inflight.contains(&key) || self.pending.contains(&key) {
+                    return None;
+                }
+                if self.inflight.len() >= self.max_parallel {
+                    self.pending.insert(key);
+                    return None;
+                }
+                self.inflight.insert(key);
+                Some(SyncTask {
+                    epoch: self.epoch.clone(),
+                    peer: Some(peer),
+                    due_ms: now_ms.saturating_add(25),
                 })
             }
             SyncTrigger::EpochChanged(epoch) => {
@@ -758,8 +791,8 @@ mod tests {
         ];
         let lookup = |_sender: &str| Some(alice_public.clone());
         let outcome = apply_offline_envelopes(&mut engine, &envelopes, &lookup, &mut prekeys, "2026-12", now);
-        assert_eq!(outcome.tombstones_applied, 1, "{outcome:?}");
-        assert_eq!(outcome.messages_applied, 1, "{outcome:?}");
+        assert_eq!(outcome.tombstones_applied, 1);
+        assert_eq!(outcome.messages_applied, 1);
         assert_eq!(outcome.acked_ids.len(), 2);
         let messages = engine.messages("alice", now).unwrap();
         assert_eq!(messages.len(), 1);

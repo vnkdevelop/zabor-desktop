@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 pub use zabor_desktop_platform::file_dialog::Owner as FileDialogOwner;
 
-const PREVIEW_LIMIT: u64 = 8 * 1024 * 1024;
+pub(in crate::shell) const PREVIEW_LIMIT: u64 = 10 * 1024 * 1024;
 const PASTED_IMAGE_LIMIT: usize = 16 * 1024 * 1024;
 const PASTED_IMAGE_BASE64_LIMIT: usize = 22_369_624;
 
@@ -250,6 +250,20 @@ fn prepare(
     if engine.owner() != binding.owner || !engine.is_friend(&binding.peer) {
         return Err(Error::FileUnavailable);
     }
+    if engine.key_changed(&binding.peer)
+        && matches!(
+            &action,
+            FileAction::PickAndSend { .. }
+                | FileAction::StageDropped { .. }
+                | FileAction::StageGranted { .. }
+                | FileAction::SendPastedImage { .. }
+                | FileAction::Request { .. }
+                | FileAction::RequestGranted { .. }
+                | FileAction::Cache { .. }
+        )
+    {
+        return Err(Error::ChatIdentity);
+    }
     let history = engine
         .messages_bounded(&binding.peer, super::super::now_ms(), MAX_MESSAGES)
         .map_err(Error::from)?;
@@ -344,7 +358,7 @@ fn prepare(
                     && message.file.as_ref().is_some_and(|file| {
                         !file.source_available
                             && file.stored_name.is_none()
-                            && file.transfer_state == "missing"
+                            && matches!(file.transfer_state.as_str(), "missing" | "failed")
                             && file.size <= PREVIEW_LIMIT
                             && is_preview_image_name(&file.name)
                     })
@@ -428,9 +442,15 @@ pub(in crate::shell) struct Work {
     observer: CancellationToken,
     reservation: Option<super::super::file_control::Reservation>,
     state: State,
+    peer_online: bool,
 }
 
 impl Work {
+    pub(in crate::shell) fn with_peer_online(mut self, peer_online: bool) -> Self {
+        self.peer_online = peer_online;
+        self
+    }
+
     pub(in crate::shell) fn start(
         io: &super::super::chat_io::ChatIo,
         engine: &mut crate::chat::ChatEngine,
@@ -448,6 +468,20 @@ impl Work {
         }
         if engine.owner() != binding.owner || !engine.is_friend(&binding.peer) {
             return Err(Error::FileUnavailable);
+        }
+        if engine.key_changed(&binding.peer)
+            && matches!(
+                &action,
+                FileAction::PickAndSend { .. }
+                    | FileAction::StageDropped { .. }
+                    | FileAction::StageGranted { .. }
+                    | FileAction::SendPastedImage { .. }
+                    | FileAction::Request { .. }
+                    | FileAction::RequestGranted { .. }
+                    | FileAction::Cache { .. }
+            )
+        {
+            return Err(Error::ChatIdentity);
         }
         let mut reservation = None;
         let state = match action {
@@ -605,6 +639,7 @@ impl Work {
             observer,
             reservation,
             state,
+            peer_online: true,
         })
     }
 
@@ -634,6 +669,7 @@ impl Work {
             observer: CancellationToken::new(),
             reservation: None,
             state,
+            peer_online: true,
         }
     }
 
@@ -643,6 +679,7 @@ impl Work {
             observer: CancellationToken::new(),
             reservation: None,
             state: State::Complete(Ok(Finished::CancelIncoming(entry.original()?))),
+            peer_online: true,
         })
     }
 
@@ -782,6 +819,7 @@ impl Work {
         let binding = self.binding.clone();
         let controls = io.controls.clone();
         let mut reservation = self.reservation.take();
+        let peer_online = self.peer_online;
         let (receiver, join) = io.dispatch_tracked(move || {
             let result = match state {
                 State::Complete(Ok(finished)) => finish(
@@ -790,6 +828,7 @@ impl Work {
                     &binding,
                     &controls,
                     &mut reservation,
+                    peer_online,
                 ),
                 State::Complete(Err(error)) => Err(error),
                 _ => Err(Error::FileUnavailable),
@@ -844,6 +883,7 @@ fn finish(
     binding: &Binding,
     controls: &Arc<super::super::file_control::Controls>,
     reservation: &mut Option<super::super::file_control::Reservation>,
+    peer_online: bool,
 ) -> Result<(ChatResult, Vec<OutboundPacket>), Error> {
     if !binding.current() {
         return Err(Error::Cancelled);
@@ -855,10 +895,18 @@ fn finish(
     let mut packets = Vec::new();
     match finished {
         Finished::Staged(files, true) => {
+            if engine.key_changed(&binding.peer) {
+                return Err(Error::ChatIdentity);
+            }
             for file in files {
                 packets.extend(
                     engine
-                        .send_file(&binding.peer, file.info().clone(), super::super::now_ms())
+                        .send_file_for_delivery(
+                            &binding.peer,
+                            file.info().clone(),
+                            super::super::now_ms(),
+                            peer_online,
+                        )
                         .map_err(Error::from)?,
                 );
                 file.commit();
@@ -948,7 +996,7 @@ fn finish(
                         && message.file.as_ref().is_some_and(|file| {
                             !file.source_available
                                 && file.stored_name.is_none()
-                                && file.transfer_state == "missing"
+                                && matches!(file.transfer_state.as_str(), "missing" | "failed")
                                 && file.size <= PREVIEW_LIMIT
                                 && is_preview_image_name(&file.name)
                         })

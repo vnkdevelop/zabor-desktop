@@ -54,7 +54,7 @@ export function Md3Slider({
     }
   }, [value]);
 
-  const toPct = (v: number) => ((v - min) / (max - min)) * 100;
+  const toPct = (v: number) => Math.max(0, Math.min(100, ((v - min) / (max - min)) * 100));
   const isMuted = localValue === 0;
 
   useLayoutEffect(() => {
@@ -177,7 +177,7 @@ export function Md3Slider({
   };
 
   return (
-    <div className={className}>
+    <div className={`w-full ${className}`}>
       {label && (
         <label className="text-xs font-bold text-textMuted mb-2 block tracking-wider">
           {label}{showPercentage ? ` — ${localValue}%` : ''}

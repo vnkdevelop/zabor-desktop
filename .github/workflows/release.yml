@@ -24,6 +24,8 @@ permissions:
 jobs:
   verify:
     runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,9 +40,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            rust -> target
-            src-tauri -> target
+          workspaces: rust -> target
 
       - uses: actions/cache@v4
         with:
@@ -82,6 +82,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     environment: release
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -96,9 +98,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            rust -> target
-            src-tauri -> target
+          workspaces: rust -> target
 
       - uses: actions/cache@v4
         with:

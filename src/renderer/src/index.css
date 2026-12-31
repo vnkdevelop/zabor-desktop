@@ -317,6 +317,8 @@ body {
 
 .chat-scroll {
   scrollbar-width: none;
+  overflow-anchor: none;
+  scroll-behavior: auto;
 }
 
 .chat-scroll::-webkit-scrollbar {

@@ -184,6 +184,7 @@ pub struct JitterRing {
     capture_epoch: Option<u16>,
     next_seq: Option<u16>,
     reorder: BTreeMap<i16, (u16, Vec<f32>)>,
+    pending_plc_samples: usize,
     plc_elapsed: usize,
     primed: bool,
     loss_ring: [bool; LOSS_WINDOW_PACKETS],
@@ -220,6 +221,7 @@ impl JitterRing {
             capture_epoch: None,
             next_seq: None,
             reorder: BTreeMap::new(),
+            pending_plc_samples: 0,
             plc_elapsed: 0,
             primed: false,
             loss_ring: [false; LOSS_WINDOW_PACKETS],
@@ -247,6 +249,7 @@ impl JitterRing {
         self.last_timestamp = None;
         self.next_seq = None;
         self.reorder.clear();
+        self.pending_plc_samples = 0;
         self.plc_elapsed = 0;
         self.primed = false;
     }
@@ -411,11 +414,21 @@ impl JitterRing {
         let mut progressed = false;
         let keys: Vec<i16> = self.reorder.keys().copied().collect();
         if let Some(first_delta) = keys.first().copied() {
-            for _ in 0..first_delta.max(1) as usize {
+            let missing_pkts = first_delta.max(1) as usize;
+            for _ in 0..missing_pkts {
                 self.record_outcome(true);
             }
             let target_seq = expected.wrapping_add(first_delta as u16);
             if let Some((_, pcm)) = self.reorder.remove(&first_delta) {
+                let frame_samples = pcm.len().max(self.last_cadence.samples_48k());
+                let missing_samples = missing_pkts
+                    .saturating_mul(frame_samples)
+                    .min(MAX_PLC_SAMPLES);
+                self.pending_plc_samples = self
+                    .pending_plc_samples
+                    .saturating_add(missing_samples)
+                    .min(MAX_PLC_SAMPLES);
+                self.late_pad_samples = (self.late_pad_samples + 48.0).min(MAX_LATE_PAD_SAMPLES);
                 self.push_pcm(&pcm);
                 self.record_outcome(false);
                 self.next_seq = Some(target_seq.wrapping_add(1));
@@ -562,11 +575,26 @@ impl JitterRing {
                 return PopAction::Silence(out.len());
             }
         }
-        if self.filled < out.len() + 4 {
+        if self.filled < 4 && self.pending_plc_samples == 0 {
             let _ = self.flush_missing_for_plc();
         }
-        let recovery_cushion = (self.target_samples * 0.5).clamp(MIN_JITTER_SAMPLES as f64, 384.0) as usize;
-        let recovery_exit = out.len().saturating_add(recovery_cushion).min(MAX_JITTER_SAMPLES);
+        if self.pending_plc_samples > 0 {
+            let n = out.len().min(self.pending_plc_samples);
+            self.pending_plc_samples -= n;
+            return PopAction::Plc {
+                samples: n,
+                gain: 1.0,
+            };
+        }
+        let recovery_cushion = if out.len() >= 240 {
+            0
+        } else {
+            (self.target_samples * 0.5).clamp(MIN_JITTER_SAMPLES as f64, 192.0) as usize
+        };
+        let recovery_exit = out
+            .len()
+            .saturating_add(recovery_cushion)
+            .min(MAX_JITTER_SAMPLES);
         let hold_for_recovery = self.plc_elapsed > 0
             && self.plc_elapsed < MAX_PLC_RECOVERY_SAMPLES
             && self.filled < recovery_exit;
@@ -865,5 +893,79 @@ mod tests {
             }
         }
         assert!(played, "PLC recovery must exit after MAX_PLC_RECOVERY_SAMPLES");
+    }
+
+    #[test]
+    fn lost_packet_emits_plc_instead_of_splicing_time_skip() {
+        let mut ring = JitterRing::new();
+        let frame = [0.25_f32; 96];
+        for i in 0..5u16 {
+            ring.push_packet(&mk_header(i, u32::from(i) * 96), &frame, u64::from(i) * 2_000);
+        }
+        let mut out = [0.0_f32; 96];
+        for _ in 0..5 {
+            assert!(matches!(ring.pop_into(&mut out), PopAction::Samples(_)));
+        }
+        ring.push_packet(&mk_header(6, 6 * 96), &frame, 12_000);
+        let first = ring.pop_into(&mut out);
+        assert!(
+            matches!(first, PopAction::Plc { samples: 96, .. }),
+            "missing seq 5 must emit PLC before seq 6, got {first:?}"
+        );
+        let second = ring.pop_into(&mut out);
+        assert!(
+            matches!(second, PopAction::Samples(n) if n >= 90),
+            "seq 6 must play right after PLC for seq 5, got {second:?}"
+        );
+    }
+
+    #[test]
+    fn single_reordered_packet_on_10ms_render_is_not_dropped_while_buffer_has_audio() {
+        let mut ring = JitterRing::new();
+        let f0 = [0.1_f32; 96];
+        let f1 = [0.2_f32; 96];
+        let f2 = [0.3_f32; 96];
+        for i in 0..5u16 {
+            ring.push_packet(&mk_header(i, u32::from(i) * 96), &f0, u64::from(i) * 2_000);
+        }
+        let mut out = [0.0_f32; 480];
+        assert!(matches!(ring.pop_into(&mut out), PopAction::Samples(_)));
+        ring.push_packet(&mk_header(5, 5 * 96), &f0, 10_000);
+        ring.push_packet(&mk_header(7, 7 * 96), &f2, 12_000);
+        let mut out_short = [0.0_f32; 240];
+        let _ = ring.pop_into(&mut out_short);
+        ring.push_packet(&mk_header(6, 6 * 96), &f1, 13_000);
+        assert!(
+            ring.buffered_samples() >= 180,
+            "late seq 6 must still be accepted with seq 7, buffered={}",
+            ring.buffered_samples()
+        );
+    }
+
+    #[test]
+    fn full_10ms_frame_exits_plc_recovery_immediately() {
+        let mut ring = JitterRing::new();
+        let frame = [0.2_f32; 96];
+        let mut out = [0.0_f32; 480];
+        for i in 0..5u16 {
+            ring.push_packet(&mk_header(i, u32::from(i) * 96), &frame, u64::from(i) * 2_000);
+        }
+        assert!(matches!(ring.pop_into(&mut out), PopAction::Samples(_)));
+        while ring.buffered_samples() >= 4 {
+            let mut drain = [0.0_f32; 16];
+            if !matches!(ring.pop_into(&mut drain), PopAction::Samples(_)) {
+                break;
+            }
+        }
+        let mut tail = [0.0_f32; 8];
+        assert!(matches!(ring.pop_into(&mut tail), PopAction::Plc { .. }));
+        for i in 5..10u16 {
+            ring.push_packet(&mk_header(i, u32::from(i) * 96), &frame, u64::from(i) * 2_000);
+        }
+        let action = ring.pop_into(&mut out);
+        assert!(
+            matches!(action, PopAction::Samples(n) if n >= 470),
+            "full 10ms frame ready in buffer must play immediately, got {action:?}"
+        );
     }
 }

@@ -9,6 +9,7 @@ export interface ChatFileAttachment {
   sourceAvailable: boolean;
   transferState: 'available' | 'missing' | 'transferring' | 'failed' | 'deleted' | 'sender-offline';
   progress: number;
+  cacheCleared?: boolean;
 }
 
 export interface ChatMessage {

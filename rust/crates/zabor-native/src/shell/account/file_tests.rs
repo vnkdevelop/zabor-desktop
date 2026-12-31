@@ -1033,6 +1033,7 @@ async fn synthetic_picker_wait_retains_join_without_owning_chat_and_never_stages
         observer: observer.clone(),
         reservation: None,
         state,
+        peer_online: true,
     };
     started.await.unwrap();
     resources
@@ -1117,6 +1118,7 @@ async fn selection_cancel_retains_received_choice_and_exact_join_across_repeated
         observer: observer.clone(),
         reservation: Some(reservation),
         state: selection_result(receiver, join),
+        peer_online: true,
     };
     started.await.unwrap();
     let request = io.controls.request(&binding, &fixture.id).unwrap();
@@ -1307,6 +1309,7 @@ async fn selection_priority_cancel_never_masks_original_blocking_join_failure() 
         observer,
         reservation: Some(reservation),
         state: selecting(&io, || panic!("owned selection join failure")),
+        peer_online: true,
     };
     let request = io.controls.request(&binding, "owned-message").unwrap();
     let choice = work.next_choice().await;

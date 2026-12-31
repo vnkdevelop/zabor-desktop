@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { DownloadSimple, ArrowSquareOut, File, Paperclip, PaperPlaneRight, Trash, Copy, Broom, PhoneCall, X, Info, DotsThree, DotsThreeVertical, Key, CaretUp, CaretDown, Image as ImageIcon } from '@phosphor-icons/react';
+import { DownloadSimple, ArrowSquareOut, File, Paperclip, PaperPlaneRight, Trash, Copy, Broom, PhoneCall, X, Info, DotsThreeVertical, Key, CaretUp, CaretDown, Image as ImageIcon } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { useAppStore, type User } from '../../store/useAppStore';
 import { useChatStore } from '../../store/useChatStore';
 import type { ChatMessage } from '../../chat/types';
 import { chatPeer } from '../../services/chatPeer';
-import { animate, play, utils, springs, stagger, EASE_OUT, EASE_IN, DUR, prefersReducedMotion } from '../../lib/anime';
+import { animate, play, utils, springs, EASE_OUT, EASE_IN, DUR, prefersReducedMotion } from '../../lib/anime';
 import { KeyFigures, shortKeyCode } from '../Shared/KeyFigures';
+import { ImageLightbox } from './ImageLightbox';
+import { clearPeerCachedPreviews, deleteCachedPreview, getCachedPreview, putCachedPreview } from './previewCache';
 
 interface ChatPanelProps {
   currentUser: User;
@@ -55,7 +57,11 @@ export function chatErrorKey(error: unknown): string {
 }
 
 const IMAGE_FILE_PATTERN = /\.(png|jpe?g|gif|webp|bmp)$/i;
-const AUTO_CACHE_IMAGE_LIMIT = 8 * 1024 * 1024;
+const AUTO_CACHE_IMAGE_LIMIT = 10 * 1024 * 1024;
+
+const MessageText = memo(function MessageText({ text }: { text: string }) {
+  return <p className="text-white text-sm whitespace-pre-wrap break-words select-text cursor-default">{renderMessageContent(text)}</p>;
+});
 const PASTED_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp', 'image/bmp']);
 const MAX_PASTED_IMAGES_PER_PASTE = 5;
 
@@ -250,12 +256,57 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const mirrorRef = useRef<HTMLTextAreaElement>(null);
   const atBottomRef = useRef(true);
-  const prevScrollHeightRef = useRef(0);
   const scrollPrevLastIdRef = useRef<string | null>(null);
   const scrollFriendRef = useRef<string | null>(null);
-  const previewUrlsRef = useRef(new Set<string>());
+  const scrollHydratedRef = useRef(false);
+  const expectedScrollTopRef = useRef<number | null>(null);
+  const topAnchorRef = useRef<{ id: string; top: number } | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const valueRef = useRef(value);
   valueRef.current = value;
+
+  const captureTopAnchor = useCallback((container: HTMLDivElement) => {
+    const list = listRef.current;
+    if (!list) {
+      topAnchorRef.current = null;
+      return;
+    }
+    const containerTop = container.getBoundingClientRect().top;
+    const nodes = list.querySelectorAll<HTMLElement>('[data-msg-id]');
+    for (const node of nodes) {
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom > containerTop) {
+        const msgId = node.getAttribute('data-msg-id');
+        if (msgId) {
+          topAnchorRef.current = { id: msgId, top: rect.top - containerTop };
+          return;
+        }
+      }
+    }
+    topAnchorRef.current = null;
+  }, []);
+
+  const restoreTopAnchor = useCallback((container: HTMLDivElement) => {
+    const anchor = topAnchorRef.current;
+    const list = listRef.current;
+    if (!anchor || !list) return;
+    const node = list.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(anchor.id)}"]`);
+    if (!node) return;
+    const containerTop = container.getBoundingClientRect().top;
+    const currentTop = node.getBoundingClientRect().top - containerTop;
+    const diff = currentTop - anchor.top;
+    if (Math.abs(diff) >= 1) {
+      container.scrollTop += diff;
+      expectedScrollTopRef.current = container.scrollTop;
+    }
+    topAnchorRef.current = { id: anchor.id, top: anchor.top };
+  }, []);
+
+  const pinToBottom = useCallback((container: HTMLDivElement) => {
+    container.scrollTop = container.scrollHeight;
+    expectedScrollTopRef.current = container.scrollTop;
+    topAnchorRef.current = null;
+  }, []);
 
   const updateInputHeight = useCallback(() => {
     const textarea = textareaRef.current;
@@ -302,14 +353,8 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
   }, [updateInputHeight]);
 
   useEffect(() => {
-    const container = scrollRef.current;
-    if (!container) return;
-    const isAtBottom = container.scrollHeight - container.scrollTop - container.clientHeight <= 100;
-    if (isAtBottom) {
-      bottomRef.current?.scrollIntoView({ block: 'end' });
-    }
-    atBottomRef.current = isAtBottom;
-  }, [inputHeight]);
+    if (atBottomRef.current && scrollRef.current) pinToBottom(scrollRef.current);
+  }, [inputHeight, pinToBottom]);
   const [dragging, setDragging] = useState(false);
   const [droppedFiles, setDroppedFiles] = useState<File[]>([]);
   const dragDepth = useRef(0);
@@ -326,7 +371,6 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
   const [chatMenu, setChatMenu] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [imagePreviewId, setImagePreviewId] = useState<string | null>(null);
-  const [previewMenu, setPreviewMenu] = useState(false);
   const [keyOpen, setKeyOpen] = useState(false);
   const [keyDetails, setKeyDetails] = useState(false);
   const keyState = useChatStore(state => state.keyStates[friend.id]);
@@ -349,49 +393,36 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
   }, []);
   useEffect(() => {
     previewInFlight.current = null;
-    for (const url of previewUrlsRef.current) {
-      if (url.startsWith('blob:')) URL.revokeObjectURL(url);
-    }
-    previewUrlsRef.current.clear();
     setPreviews({});
     setPreviewFailures({});
     setCollapsedPreviews({});
     autoCacheAttemptedRef.current.clear();
     autoCacheInFlightRef.current = null;
     setImagePreviewId(null);
-    setPreviewMenu(false);
     setChatMenu(false);
     setConfirmClear(false);
     setKeyOpen(false);
     setKeyDetails(false);
-    atBottomRef.current = true;
-    prevScrollHeightRef.current = 0;
-    scrollPrevLastIdRef.current = null;
-    scrollFriendRef.current = null;
   }, [friend.id]);
-  useEffect(() => () => {
-    for (const url of previewUrlsRef.current) {
-      if (url.startsWith('blob:')) URL.revokeObjectURL(url);
-    }
-    previewUrlsRef.current.clear();
-  }, []);
   useEffect(() => {
-    if (messages.length !== 0 || previewUrlsRef.current.size === 0) return;
+    if (messages.length !== 0) return;
     previewInFlight.current = null;
-    for (const url of previewUrlsRef.current) {
-      if (url.startsWith('blob:')) URL.revokeObjectURL(url);
-    }
-    previewUrlsRef.current.clear();
+    clearPeerCachedPreviews(currentUser.id, friend.id);
     setPreviews({});
     setPreviewFailures({});
     setCollapsedPreviews({});
     autoCacheAttemptedRef.current.clear();
     autoCacheInFlightRef.current = null;
     setImagePreviewId(null);
-    setPreviewMenu(false);
-  }, [messages.length]);
+  }, [currentUser.id, friend.id, messages.length]);
+  const prevConnectedRef = useRef(connected);
+  const prevAutoCacheFriendRef = useRef(friend.id);
   useEffect(() => {
-    if (!connected) return;
+    const friendChanged = prevAutoCacheFriendRef.current !== friend.id;
+    const reconnected = !prevConnectedRef.current && connected;
+    prevAutoCacheFriendRef.current = friend.id;
+    prevConnectedRef.current = connected;
+    if (!connected || (!friendChanged && !reconnected)) return;
     autoCacheAttemptedRef.current.clear();
     setAutoCacheTick(tick => tick + 1);
   }, [connected, friend.id]);
@@ -403,6 +434,7 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
       && Boolean(message.file)
       && !message.file!.storedName
       && message.file!.transferState === 'missing'
+      && !message.file!.cacheCleared
       && message.file!.size <= AUTO_CACHE_IMAGE_LIMIT
       && !autoCacheAttemptedRef.current.has(message.id)
     );
@@ -423,6 +455,10 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
       const images = extractClipboardImages(event.clipboardData);
       if (images.length === 0) return;
       event.preventDefault();
+      if (keyState?.changed) {
+        useAppStore.getState().setSystemToast(t('chat.errors.keyChanged'));
+        return;
+      }
       const peer = friend.id;
       void (async () => {
         for (const image of images) {
@@ -437,11 +473,10 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [friend.id, confirmClear, keyOpen, imagePreviewId, droppedFiles.length]);
+  }, [friend.id, confirmClear, keyOpen, imagePreviewId, droppedFiles.length, keyState?.changed, t]);
   useEffect(() => {
     if (imagePreviewId && !messages.some(message => message.id === imagePreviewId)) {
       setImagePreviewId(null);
-      setPreviewMenu(false);
     }
   }, [messages, imagePreviewId]);
   useEffect(() => {
@@ -450,18 +485,20 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
     let message: ChatMessage | undefined;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const item = messages[index];
-      if (isImageMessage(item) && item.file?.storedName && !previews[item.id] && !previewFailures[item.id]) {
+      const storedName = item.file?.storedName;
+      if (isImageMessage(item) && storedName && !previews[item.id] && !getCachedPreview(currentUser.id, peer, item.id, storedName) && !previewFailures[item.id]) {
         message = item;
         break;
       }
     }
-    if (!message) return;
+    if (!message || !message.file?.storedName) return;
+    const storedName = message.file.storedName;
     previewInFlight.current = message.id;
     void chatPeer.previewFile(message).then(url => {
       if (previewInFlight.current === message.id) previewInFlight.current = null;
       if (!previewAlive.current || activeFriendRef.current !== peer) return;
       if (url) {
-        previewUrlsRef.current.add(url);
+        putCachedPreview(currentUser.id, peer, message!.id, storedName, url, message!.file?.size);
         setPreviews(previous => previous[message!.id] === url ? previous : { ...previous, [message!.id]: url });
       } else {
         setPreviewFailures(previous => previous[message.id] ? previous : { ...previous, [message.id]: true });
@@ -471,7 +508,7 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
       if (!previewAlive.current || activeFriendRef.current !== peer) return;
       setPreviewFailures(previous => previous[message.id] ? previous : { ...previous, [message.id]: true });
     });
-  }, [messages, previews, previewFailures, friend.id]);
+  }, [messages, previews, previewFailures, friend.id, currentUser.id]);
   useEffect(() => {
     if (!chatMenu) return;
     const close = () => setChatMenu(false);
@@ -481,31 +518,44 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
   useLayoutEffect(() => {
     const container = scrollRef.current;
     if (!container) return;
-    const previousHeight = prevScrollHeightRef.current;
-    const wasAtBottom = atBottomRef.current;
-    if (scrollFriendRef.current !== friend.id) {
+    const isFriendSwitch = scrollFriendRef.current !== friend.id;
+    const isFirstHydration = !scrollHydratedRef.current && messages.length > 0;
+    if (isFriendSwitch || isFirstHydration) {
       scrollFriendRef.current = friend.id;
+      scrollHydratedRef.current = messages.length > 0;
       scrollPrevLastIdRef.current = lastMessageId;
-      container.scrollTop = container.scrollHeight;
       atBottomRef.current = true;
-      prevScrollHeightRef.current = container.scrollHeight;
+      pinToBottom(container);
       return;
     }
-    const appended = lastMessageId !== scrollPrevLastIdRef.current;
     scrollPrevLastIdRef.current = lastMessageId;
-    if (wasAtBottom) {
-      container.scrollTop = container.scrollHeight;
-    } else if (appended || previousHeight > 0) {
-      container.scrollTop += container.scrollHeight - previousHeight;
+    if (atBottomRef.current) {
+      pinToBottom(container);
+    } else {
+      restoreTopAnchor(container);
     }
-    prevScrollHeightRef.current = container.scrollHeight;
-  }, [friend.id, messages, lastMessageId]);
+  }, [friend.id, messages, lastMessageId, pinToBottom, restoreTopAnchor]);
+  useEffect(() => {
+    const list = listRef.current;
+    if (!list || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      const container = scrollRef.current;
+      if (!container) return;
+      if (atBottomRef.current) {
+        pinToBottom(container);
+      } else {
+        restoreTopAnchor(container);
+      }
+    });
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [friend.id, messages.length > 0, pinToBottom, restoreTopAnchor]);
   useLayoutEffect(() => {
     const el = rootRef.current;
     if (!el) return;
-    if (prefersReducedMotion()) { utils.set(el, { opacity: 1, scale: 1, translateY: 0 }); return; }
-    utils.set(el, { opacity: 0, scale: 0.985, translateY: 8 });
-    void play(el, { opacity: [0, 1], scale: [0.985, 1], translateY: [8, 0], duration: DUR.base, ease: EASE_OUT });
+    if (prefersReducedMotion()) { utils.set(el, { opacity: 1 }); return; }
+    utils.set(el, { opacity: 0 });
+    void play(el, { opacity: [0, 1], duration: 140, ease: EASE_OUT });
   }, []);
   useLayoutEffect(() => {
     const container = scrollRef.current;
@@ -513,32 +563,17 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
     const total = messages.length;
     const appended = lastMessageId !== prevLastIdRef.current;
     prevLastIdRef.current = lastMessageId;
-    if (staggerFriendRef.current !== friend.id) {
-      staggerFriendRef.current = friend.id;
-      prevLenRef.current = total;
-      if (prefersReducedMotion()) return;
-      const bubbles = Array.from(container.querySelectorAll<HTMLElement>('[data-bubble]'));
-      const incoming = bubbles.filter(node => node.getAttribute('data-dir') === 'in');
-      const outgoing = bubbles.filter(node => node.getAttribute('data-dir') === 'out');
-      if (incoming.length) {
-        utils.set(incoming, { opacity: 0, translateX: -16 });
-        animate(incoming, { opacity: [0, 1], translateX: [-16, 0], duration: DUR.base, ease: EASE_OUT, delay: stagger(30) });
-      }
-      if (outgoing.length) {
-        utils.set(outgoing, { opacity: 0, translateX: 16 });
-        animate(outgoing, { opacity: [0, 1], translateX: [16, 0], duration: DUR.base, ease: EASE_OUT, delay: stagger(30) });
-      }
-      return;
-    }
-    if (!appended || total <= prevLenRef.current) { prevLenRef.current = total; return; }
-    const added = total - prevLenRef.current;
+    const sameFriend = staggerFriendRef.current === friend.id;
+    const previousLen = prevLenRef.current;
+    staggerFriendRef.current = friend.id;
     prevLenRef.current = total;
-    if (prefersReducedMotion()) return;
+    const added = total - previousLen;
+    if (!sameFriend || !appended || previousLen === 0 || added <= 0 || added > 3 || prefersReducedMotion()) return;
     const all = Array.from(container.querySelectorAll<HTMLElement>('[data-bubble]'));
     all.slice(-added).forEach(node => {
-      const fromX = node.getAttribute('data-dir') === 'out' ? 16 : -16;
+      const fromX = node.getAttribute('data-dir') === 'out' ? 12 : -12;
       utils.set(node, { opacity: 0, translateX: fromX });
-      animate(node, { opacity: [0, 1], translateX: [fromX, 0], duration: DUR.base, ease: EASE_OUT });
+      animate(node, { opacity: [0, 1], translateX: [fromX, 0], duration: DUR.micro, ease: EASE_OUT });
     });
   }, [friend.id, messages.length, lastMessageId]);
   useEffect(() => {
@@ -575,10 +610,12 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
     };
   }, [menu]);
 
-  const canSend = value.trim().length > 0 && value.trim().length <= 4000;
+  const canSend = !keyState?.changed && value.trim().length > 0 && value.trim().length <= 4000;
   const status = useMemo(() => connected ? t('chat.connected') : friend.isOnline ? t('chat.connecting') : t('chat.offline'), [connected, friend.isOnline, t]);
   const previewMessage = imagePreviewId ? messages.find(message => message.id === imagePreviewId) ?? null : null;
-  const previewUrl = previewMessage ? previews[previewMessage.id] ?? null : null;
+  const previewUrl = previewMessage?.file?.storedName
+    ? (previews[previewMessage.id] ?? getCachedPreview(currentUser.id, friend.id, previewMessage.id, previewMessage.file.storedName) ?? null)
+    : null;
 
   const send = async () => {
     if (!canSend) return;
@@ -591,6 +628,7 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
 
   const clearChat = async () => {
     setConfirmClear(false);
+    clearPeerCachedPreviews(currentUser.id, friend.id);
     try { await chatPeer.clearConversation(friend.id); } catch (error) { reportChatError(error); }
   };
 
@@ -606,6 +644,23 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
     } catch (error) {
       reportChatError(error);
     }
+  };
+
+  const clearCachedPreview = (messageId: string) => {
+    autoCacheAttemptedRef.current.add(messageId);
+    deleteCachedPreview(currentUser.id, friend.id, messageId);
+    setPreviews(previous => {
+      if (!previous[messageId]) return previous;
+      const next = { ...previous };
+      delete next[messageId];
+      return next;
+    });
+    setPreviewFailures(previous => {
+      if (!previous[messageId]) return previous;
+      const next = { ...previous };
+      delete next[messageId];
+      return next;
+    });
   };
 
   const download = async (message: ChatMessage) => {
@@ -705,6 +760,9 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
             </button>
             {chatMenu && (
               <div className="glass-sheet absolute right-0 top-12 z-[130] w-48 py-2 rounded-[14px]" onPointerDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>
+                <button type="button" onClick={() => { setChatMenu(false); setKeyOpen(true); }} className="w-full text-left px-4 py-2 flex items-center gap-3 text-white font-medium hover:bg-surfaceHover/80 transition-colors select-none">
+                  <Key weight="bold" size={16} className={keyState?.changed ? 'text-danger' : 'text-white/80'} />{t('chat.keyButton')}
+                </button>
                 <button type="button" disabled={messages.length === 0} onClick={() => { setChatMenu(false); setConfirmClear(true); }} className="w-full text-left px-4 py-2 flex items-center gap-3 text-danger font-medium hover:bg-surfaceHover/80 disabled:opacity-40 transition-colors select-none">
                   <Trash weight="bold" size={16} />{t('chat.clearChat')}
                 </button>
@@ -718,26 +776,83 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
       </div>
 
       {keyState?.changed && (
-        <div className="mx-4 mt-3 rounded-[14px] border border-danger/40 bg-danger/10 px-3 py-2.5 flex items-center gap-3 shrink-0">
-          <Key weight="bold" size={18} className="text-danger shrink-0" />
-          <div className="min-w-0 flex-1 text-xs text-white">{t('chat.keyChangedBanner')}</div>
-          <button type="button" onClick={() => setKeyOpen(true)} className="px-3 py-2 rounded-xl bg-surface/70 hover:bg-surfaceHover/80 text-xs font-bold text-white active:scale-[0.98] transition-all shrink-0">
-            {t('chat.keyDetails')}
-          </button>
+        <div className="mx-4 mt-3 rounded-[16px] border border-danger/55 bg-danger/15 backdrop-blur-xl p-4 flex flex-col gap-3 shrink-0">
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-xl bg-danger/20 border border-danger/40 flex items-center justify-center shrink-0">
+              <Key weight="bold" size={19} className="text-danger" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-bold text-white">{t('chat.keyChangedTitle')}</div>
+              <div className="mt-1 text-xs leading-relaxed text-white/75">{t('chat.keyChangedExplain')}</div>
+            </div>
+          </div>
+          {keyState.previousFingerprint && keyState.pendingFingerprint && (
+            <div className="flex items-center justify-center gap-5 rounded-xl bg-black/25 border border-white/[0.06] py-2.5 px-3">
+              <div className="flex flex-col items-center gap-1">
+                <span className="text-[11px] text-textMuted">{t('chat.keyWas')}</span>
+                <KeyFigures fingerprintHex={keyState.previousFingerprint} size={36} />
+                <span className="font-mono text-[10px] text-textMuted">{shortKeyCode(keyState.previousFingerprint)}</span>
+              </div>
+              <span className="text-white/40 text-sm">→</span>
+              <div className="flex flex-col items-center gap-1">
+                <span className="text-[11px] text-textMuted">{t('chat.keyNow')}</span>
+                <KeyFigures fingerprintHex={keyState.pendingFingerprint} size={36} />
+                <span className="font-mono text-[10px] text-white">{shortKeyCode(keyState.pendingFingerprint)}</span>
+              </div>
+            </div>
+          )}
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={() => void acceptPeerKey()} className="flex-1 py-2.5 px-4 rounded-xl bg-primary/90 hover:opacity-90 text-xs font-bold text-white active:scale-[0.98] transition-all">
+              {t('chat.keyRePin')}
+            </button>
+            <button type="button" onClick={() => setKeyOpen(true)} className="py-2.5 px-4 rounded-xl bg-surface/70 hover:bg-surfaceHover/80 text-xs font-bold text-white active:scale-[0.98] transition-all shrink-0">
+              {t('chat.keyDetails')}
+            </button>
+          </div>
         </div>
       )}
 
-      <div ref={scrollRef} onScroll={() => { const container = scrollRef.current; if (container) atBottomRef.current = container.scrollHeight - container.scrollTop - container.clientHeight <= 100; }} className="chat-scroll flex-1 min-h-0 overflow-y-auto p-4">
+      <div
+        ref={scrollRef}
+        onScroll={() => {
+          const container = scrollRef.current;
+          if (!container) return;
+          if (expectedScrollTopRef.current !== null && Math.abs(container.scrollTop - expectedScrollTopRef.current) <= 2) {
+            expectedScrollTopRef.current = null;
+            return;
+          }
+          expectedScrollTopRef.current = null;
+          const isBottom = container.scrollHeight - container.scrollTop - container.clientHeight <= 80;
+          atBottomRef.current = isBottom;
+          if (isBottom) {
+            topAnchorRef.current = null;
+          } else {
+            captureTopAnchor(container);
+          }
+        }}
+        className="chat-scroll flex-1 min-h-0 overflow-y-auto p-4"
+      >
         {messages.length === 0 ? (
           <div className="h-full flex items-center justify-center text-textMuted font-medium">{t('chat.empty')}</div>
         ) : (
-          <div className="flex flex-col gap-2">
+          <div ref={listRef} className="flex flex-col gap-2">
             {messages.map(message => {
               const own = message.senderId === currentUser.id;
-              const hasImagePreview = Boolean(isImageMessage(message) && message.file?.storedName && previews[message.id]);
+              const isImg = isImageMessage(message);
+              const previewSrc = message.file?.storedName
+                ? (previews[message.id] ?? getCachedPreview(currentUser.id, friend.id, message.id, message.file.storedName))
+                : undefined;
+              const hasImagePreview = Boolean(isImg && previewSrc);
               const isCollapsed = hasImagePreview && Boolean(collapsedPreviews[message.id]);
+              const framelessImage = hasImagePreview && !isCollapsed;
+              const timeLabel = `${new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}${own ? ` · ${t(`chat.delivery.${message.delivery}`)}` : ''}`;
+              const canRetryInlineImage = Boolean(
+                isImg && !own && message.file && !message.file.storedName
+                && (message.file.transferState === 'missing' || message.file.transferState === 'failed')
+                && message.file.size <= AUTO_CACHE_IMAGE_LIMIT && connected && (route === 'p2p' || route === 'turn')
+              );
               return (
-                <div key={message.id} className={`flex ${own ? 'justify-end' : 'justify-start'}`}>
+                <div key={message.id} data-msg-id={message.id} className={`flex ${own ? 'justify-end' : 'justify-start'}`}>
                   <div
                     data-bubble
                     data-dir={own ? 'out' : 'in'}
@@ -759,10 +874,12 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
                         selectedText: isInside ? rawSelected : undefined
                       });
                     }}
-                    className={`${hasImagePreview ? 'w-[320px] max-w-[72%]' : 'max-w-[72%]'} rounded-[14px] ${hasImagePreview && !isCollapsed ? 'p-2' : 'px-4 py-3'} border ${own ? 'bg-primary/20 border-primary/30' : 'bg-surface/70 border-white/[0.07]'}`}
+                    className={framelessImage
+                      ? 'relative max-w-[340px] sm:max-w-[72%] rounded-[14px] overflow-hidden border border-white/[0.1] bg-black/25 select-none group/img'
+                      : `${hasImagePreview ? 'w-[320px] max-w-[72%]' : 'max-w-[72%]'} rounded-[14px] px-4 py-3 border ${own ? 'bg-primary/20 border-primary/30' : 'bg-surface/70 border-white/[0.07]'}`}
                   >
                     {message.kind === 'text' ? (
-                      <p className="text-white text-sm whitespace-pre-wrap break-words select-text cursor-default">{renderMessageContent(message.text)}</p>
+                      <MessageText text={message.text} />
                     ) : message.file && (
                       hasImagePreview ? (
                         isCollapsed ? (
@@ -789,58 +906,97 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
                             </button>
                           </div>
                         ) : (
-                          <div className="relative w-full overflow-hidden rounded-[10px] border border-white/[0.07] bg-black/30 select-none">
+                          <>
                             <button
                               type="button"
-                              onClick={() => { setImagePreviewId(message.id); setPreviewMenu(false); }}
-                              className="w-full block cursor-zoom-in active:scale-[0.99] transition-transform"
+                              onClick={() => setImagePreviewId(message.id)}
+                              className="block w-full cursor-zoom-in active:scale-[0.995] transition-transform"
                               title={t('chat.imagePreview')}
                               aria-label={t('chat.imagePreview')}
                             >
                               <img
-                                src={previews[message.id]}
+                                src={previewSrc}
                                 alt={message.file.name}
-                                onLoad={() => { const container = scrollRef.current; if (!container) return; if (atBottomRef.current) container.scrollTop = container.scrollHeight; else { container.scrollTop += container.scrollHeight - prevScrollHeightRef.current; } prevScrollHeightRef.current = container.scrollHeight; }}
-                                className="w-full max-h-72 object-cover block"
+                                onLoad={() => { const container = scrollRef.current; if (container && atBottomRef.current) pinToBottom(container); }}
+                                className="block max-w-full max-h-[340px] min-w-[140px] min-h-[90px] w-auto h-auto object-cover"
                                 draggable={false}
                               />
                             </button>
-                            <button
-                              type="button"
-                              onClick={event => {
-                                event.stopPropagation();
-                                setCollapsedPreviews(previous => ({ ...previous, [message.id]: true }));
-                              }}
-                              className="absolute top-2 right-2 z-10 w-7 h-7 rounded-lg bg-black/55 backdrop-blur-md border border-white/[0.12] text-white/80 hover:text-white hover:bg-black/75 flex items-center justify-center transition-all active:scale-95"
-                              title={t('chat.collapsePreview')}
-                              aria-label={t('chat.collapsePreview')}
-                            >
-                              <CaretUp weight="bold" size={14} />
-                            </button>
-                            <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-3 pb-2 pt-7 text-left">
-                              <div className="text-xs font-semibold text-white/95 truncate">{message.file.name}</div>
-                              <div className="text-[11px] text-white/65">{formatSize(message.file.size, t)}</div>
+                            <div className="pointer-events-none absolute inset-x-0 top-0 h-14 bg-gradient-to-b from-black/55 to-transparent opacity-0 group-hover/img:opacity-100 transition-opacity" />
+                            <div className="pointer-events-none absolute top-2 left-2 max-w-[60%] px-2.5 py-1 rounded-lg bg-black/55 backdrop-blur-md border border-white/[0.1] text-[11px] font-medium text-white/95 truncate opacity-0 group-hover/img:opacity-100 transition-opacity">
+                              {message.file.name}
                             </div>
-                          </div>
+                            <div className="absolute top-2 right-2 z-10 flex items-center gap-1 opacity-0 group-hover/img:opacity-100 transition-opacity">
+                              <button
+                                type="button"
+                                onClick={event => {
+                                  event.stopPropagation();
+                                  void download(message).catch(reportChatError);
+                                }}
+                                className="w-7 h-7 rounded-lg bg-black/60 backdrop-blur-md border border-white/[0.14] text-white/90 hover:text-white hover:bg-black/80 flex items-center justify-center transition-all active:scale-95"
+                                title={message.file.savedPath ? t('chat.openFile') : t('chat.download')}
+                                aria-label={message.file.savedPath ? t('chat.openFile') : t('chat.download')}
+                              >
+                                {message.file.savedPath ? <ArrowSquareOut weight="bold" size={14} /> : <DownloadSimple weight="bold" size={14} />}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={event => {
+                                  event.stopPropagation();
+                                  setCollapsedPreviews(previous => ({ ...previous, [message.id]: true }));
+                                }}
+                                className="w-7 h-7 rounded-lg bg-black/60 backdrop-blur-md border border-white/[0.14] text-white/90 hover:text-white hover:bg-black/80 flex items-center justify-center transition-all active:scale-95"
+                                title={t('chat.collapsePreview')}
+                                aria-label={t('chat.collapsePreview')}
+                              >
+                                <CaretUp weight="bold" size={14} />
+                              </button>
+                            </div>
+                            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-black/65 via-black/20 to-transparent" />
+                            <div className="pointer-events-none absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[10px] font-medium text-white/95 select-none">
+                              {timeLabel}
+                            </div>
+                          </>
                         )
                       ) : (
                       <div className="flex flex-col gap-2 min-w-[240px] select-none">
                         <div className="flex items-center gap-3 min-w-0">
-                          <div className="w-10 h-10 rounded-xl bg-white/[0.06] flex items-center justify-center shrink-0"><File weight="bold" size={20} /></div>
+                          <div className="w-10 h-10 rounded-xl bg-white/[0.06] flex items-center justify-center shrink-0">
+                            {isImg ? <ImageIcon weight="bold" size={20} className="text-primaryText" /> : <File weight="bold" size={20} />}
+                          </div>
                           <div className="min-w-0 flex-1">
                             <div className="text-white text-sm font-semibold truncate">{message.file.name}</div>
                             <div className="text-textMuted text-xs">{formatSize(message.file.size, t)}</div>
-                            {message.file.transferState === 'transferring' && <div className="h-1 bg-black/30 rounded-full overflow-hidden mt-2"><div className="h-full bg-primary origin-left" style={{ transform: `scaleX(${message.file.progress})` }} /></div>}
+                            {message.file.transferState === 'transferring' && (
+                              <>
+                                {isImg && <div className="text-textMuted text-[11px] mt-1">{t('chat.loadingImage')}</div>}
+                                <div className="h-1 bg-black/30 rounded-full overflow-hidden mt-1.5"><div className="h-full bg-primary origin-left" style={{ transform: `scaleX(${message.file.progress})` }} /></div>
+                              </>
+                            )}
                             {message.file.transferState === 'deleted' && <div className="text-danger text-xs mt-1">{own ? t('chat.file.deletedByYou') : t('chat.file.deletedBySender')}</div>}
                             {message.file.transferState === 'failed' && <div className="text-warning text-xs mt-1">{t('chat.file.failed')}</div>}
                             {message.file.transferState === 'sender-offline' && <div className="text-warning text-xs mt-1">{t('chat.fileUnavailableSenderOffline')}</div>}
+                            {canRetryInlineImage && message.file.transferState === 'missing' && (
+                              <div className="text-primaryText/80 text-[11px] mt-1">{t('chat.tapToLoadImage')}</div>
+                            )}
                           </div>
                           {message.file.transferState === 'transferring' ? (
                             <button onClick={() => void chatPeer.cancelDownload(message)} className="w-9 h-9 rounded-xl bg-surface/70 hover:bg-surfaceHover/80 flex items-center justify-center active:scale-95" title={t('chat.cancel')}>
                               <X weight="bold" size={17} />
                             </button>
                           ) : (message.file.savedPath || !['deleted', 'sender-offline'].includes(message.file.transferState)) && (
-                            <button onClick={() => void download(message).catch(reportChatError)} className="w-9 h-9 rounded-xl bg-surface/70 hover:bg-surfaceHover/80 flex items-center justify-center active:scale-95" title={message.file.savedPath ? t('chat.openFile') : t('chat.download')}>
+                            <button
+                              onClick={() => {
+                                if (canRetryInlineImage) {
+                                  autoCacheAttemptedRef.current.delete(message.id);
+                                  void chatPeer.cacheFile(message).catch(reportChatError);
+                                } else {
+                                  void download(message).catch(reportChatError);
+                                }
+                              }}
+                              className="w-9 h-9 rounded-xl bg-surface/70 hover:bg-surfaceHover/80 flex items-center justify-center active:scale-95"
+                              title={message.file.savedPath ? t('chat.openFile') : t('chat.download')}
+                            >
                               {message.file.savedPath ? <ArrowSquareOut weight="bold" size={17} /> : <DownloadSimple weight="bold" size={17} />}
                             </button>
                           )}
@@ -848,9 +1004,11 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
                       </div>
                       )
                     )}
-                    <div className={`${hasImagePreview && !isCollapsed ? 'px-1 mt-1' : 'mt-1.5'} text-[10px] text-white/35 text-right select-none`}>
-                      {new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}{own ? ` · ${t(`chat.delivery.${message.delivery}`)}` : ''}
-                    </div>
+                    {!framelessImage && (
+                      <div className="mt-1.5 text-[10px] text-white/35 text-right select-none">
+                        {timeLabel}
+                      </div>
+                    )}
                   </div>
                 </div>
               );
@@ -860,6 +1018,19 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
         )}
       </div>
 
+      {keyState?.changed ? (
+        <div className="p-4 border-t border-danger/30 bg-danger/10 flex items-center gap-3 shrink-0">
+          <Key weight="bold" size={18} className="text-danger shrink-0" />
+          <div className="min-w-0 flex-1 text-xs text-white/85">{t('chat.keyBlockedInput')}</div>
+          <button
+            type="button"
+            onClick={() => void acceptPeerKey()}
+            className="px-4 py-2.5 rounded-xl bg-primary/90 hover:opacity-90 text-xs font-bold text-white active:scale-[0.98] transition-all shrink-0"
+          >
+            {t('chat.keyAcceptNow')}
+          </button>
+        </div>
+      ) : (
       <div className="p-4 border-t border-white/[0.07] flex items-end gap-2 shrink-0">
         <button onClick={() => void chatPeer.sendFiles(friend.id).catch(reportChatError)} className="w-11 h-11 rounded-[14px] bg-surface/70 hover:bg-surfaceHover/80 text-white flex items-center justify-center transition-transform active:scale-95" title={t('chat.attach')}>
           <Paperclip weight="bold" size={20} />
@@ -891,6 +1062,7 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
           <PaperPlaneRight weight="bold" size={20} />
         </button>
       </div>
+      )}
 
       {menu && createPortal(
         <div ref={menuRef} className="fixed z-[999999] glass-sheet py-2 w-48 rounded-[14px] select-none" style={{ left: menu.x, top: menu.y }} onClick={event => event.stopPropagation()} onContextMenu={event => { event.preventDefault(); event.stopPropagation(); }}>
@@ -910,12 +1082,32 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
             && menu.message.file.transferState !== 'transferring'
             && (menu.message.file.savedPath || !['deleted', 'sender-offline'].includes(menu.message.file.transferState))
             && (menu.message.senderId !== currentUser.id || menu.message.file.storedName || menu.message.file.savedPath) && (
-            <button onClick={() => { void download(menu.message).catch(reportChatError); setMenu(null); }} className="w-full text-left px-4 py-2 flex items-center gap-3 text-white hover:bg-surfaceHover/80">
+            <button onClick={() => {
+              const target = menu.message;
+              setMenu(null);
+              const cacheInlineImage = Boolean(
+                isImageMessage(target)
+                && target.senderId !== currentUser.id
+                && target.file
+                && !target.file.storedName
+                && !target.file.savedPath
+                && (target.file.transferState === 'missing' || target.file.transferState === 'failed')
+                && target.file.size <= AUTO_CACHE_IMAGE_LIMIT
+                && connected
+                && (route === 'p2p' || route === 'turn')
+              );
+              if (cacheInlineImage) {
+                autoCacheAttemptedRef.current.delete(target.id);
+                void chatPeer.cacheFile(target).catch(reportChatError);
+              } else {
+                void download(target).catch(reportChatError);
+              }
+            }} className="w-full text-left px-4 py-2 flex items-center gap-3 text-white hover:bg-surfaceHover/80">
               {menu.message.file.savedPath ? <ArrowSquareOut weight="bold" size={16} /> : <DownloadSimple weight="bold" size={16} />}
               {menu.message.file.savedPath ? t('chat.openFile') : t('chat.download')}
             </button>
           )}
-          {menu.message.file?.storedName && <button onClick={() => { if (imagePreviewId === menu.message.id) { setImagePreviewId(null); setPreviewMenu(false); } void chatPeer.clearFile(menu.message).catch(reportChatError); setMenu(null); }} className="w-full text-left px-4 py-2 flex items-center gap-3 text-white hover:bg-surfaceHover/80"><Broom weight="bold" size={16} />{t('chat.clearFile')}</button>}
+          {menu.message.file?.storedName && <button onClick={() => { if (imagePreviewId === menu.message.id) { setImagePreviewId(null); } clearCachedPreview(menu.message.id); void chatPeer.clearFile(menu.message).catch(reportChatError); setMenu(null); }} className="w-full text-left px-4 py-2 flex items-center gap-3 text-white hover:bg-surfaceHover/80"><Broom weight="bold" size={16} />{t('chat.clearFile')}</button>}
           <button onClick={() => { void chatPeer.deleteLocal(menu.message).catch(reportChatError); setMenu(null); }} className="w-full text-left px-4 py-2 flex items-center gap-3 text-danger hover:bg-surfaceHover/80"><Trash weight="bold" size={16} />{t('chat.deleteMessage')}</button>
         </div>,
         document.body
@@ -1008,35 +1200,17 @@ export function ChatPanel({ currentUser, friend, onCall, onOpenProfile }: ChatPa
         </div>,
         document.body
       )}
-      {previewMessage && previewUrl && createPortal(
-        <div className="fixed inset-0 z-[100000] bg-black/70 backdrop-blur-md flex items-center justify-center p-3 pt-[3.75rem]" onClick={() => { setImagePreviewId(null); setPreviewMenu(false); }}>
-          <div className="glass-modal relative flex h-full max-h-[calc(100vh-4.5rem)] w-full max-w-[1200px] items-center justify-center overflow-hidden p-3" onClick={event => { event.stopPropagation(); setPreviewMenu(false); }}>
-            <img src={previewUrl} alt={previewMessage.file?.name ?? ''} className="max-h-full max-w-full object-contain select-none" draggable={false} />
-            <div className="absolute right-3 top-3 flex items-center gap-1.5">
-              <div className="relative">
-                <button type="button" onClick={event => { event.stopPropagation(); setPreviewMenu(open => !open); }} className="w-10 h-10 rounded-xl bg-surface/70 hover:bg-surfaceHover/80 text-white flex items-center justify-center transition-colors active:scale-95" title={t('chat.more')} aria-label={t('chat.more')}>
-                  <DotsThree weight="bold" size={22} />
-                </button>
-                {previewMenu && (
-                  <div className="glass-sheet absolute right-0 top-12 w-48 py-2 rounded-[14px]" onClick={event => event.stopPropagation()}>
-                    <button type="button" onClick={() => { setPreviewMenu(false); void download(previewMessage).catch(reportChatError); }} className="w-full text-left px-4 py-2 flex items-center gap-3 text-white font-medium hover:bg-surfaceHover/80 transition-colors select-none">
-                      {previewMessage.file?.savedPath ? <ArrowSquareOut weight="bold" size={16} /> : <DownloadSimple weight="bold" size={16} />}{previewMessage.file?.savedPath ? t('chat.openFile') : t('chat.download')}
-                    </button>
-                    {previewMessage.file?.storedName && (
-                      <button type="button" onClick={() => { setPreviewMenu(false); setImagePreviewId(null); void chatPeer.clearFile(previewMessage).catch(reportChatError); }} className="w-full text-left px-4 py-2 flex items-center gap-3 text-danger font-medium hover:bg-surfaceHover/80 transition-colors select-none">
-                        <Broom weight="bold" size={16} />{t('chat.clearFile')}
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-              <button type="button" onClick={() => { setImagePreviewId(null); setPreviewMenu(false); }} className="w-10 h-10 rounded-xl bg-surface/70 hover:bg-surfaceHover/80 text-white flex items-center justify-center transition-colors active:scale-95" title={t('common.close')} aria-label={t('common.close')}>
-                <X weight="bold" size={20} />
-              </button>
-            </div>
-          </div>
-        </div>,
-        document.body
+      {previewMessage && previewUrl && previewMessage.file && (
+        <ImageLightbox
+          src={previewUrl}
+          name={previewMessage.file.name}
+          sizeLabel={formatSize(previewMessage.file.size, t)}
+          savedPath={previewMessage.file.savedPath}
+          hasStoredName={Boolean(previewMessage.file.storedName)}
+          onClose={() => setImagePreviewId(null)}
+          onDownload={() => void download(previewMessage).catch(reportChatError)}
+          onClearFile={() => { setImagePreviewId(null); clearCachedPreview(previewMessage.id); void chatPeer.clearFile(previewMessage).catch(reportChatError); }}
+        />
       )}
       {droppedFiles.length > 0 && createPortal(
         <div className="fixed inset-0 z-[100000] bg-black/70 backdrop-blur-md flex items-center justify-center p-3 pt-[3.75rem]">

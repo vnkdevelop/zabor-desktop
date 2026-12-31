@@ -2950,6 +2950,7 @@ async fn worker(
     let mut session_ready = false;
     let mut conn_fsm = zabor_native::conn_fsm::ConnFsm::default();
     let mut ping_probe = zabor_native::ping_probe::PingProbe::default();
+    let mut ping_diag = zabor_native::ping_probe::PingDiagTracker::default();
     let mut ping_watch = tokio::time::interval(Duration::from_secs(2));
     ping_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending_ping: Option<std::pin::Pin<Box<dyn std::future::Future<Output = (IntentTicket, Option<u32>)> + Send>>> = None;
@@ -2980,8 +2981,10 @@ async fn worker(
         .map(|profile| profile.root().join("chat-files"))
         .unwrap_or_default();
     let mut chat_ice = Vec::<zabor_native::media::IceServerSettings>::new();
+    let mut chat_ice_expires_at: Option<u64> = None;
     let mut chat_failed = false;
     let mut friends = Vec::<String>::new();
+    let mut online_friends = BTreeSet::<String>::new();
     let mut channels = Vec::<zabor_native::auth::Channel>::new();
     let avatar_hashes = Arc::new(std::sync::Mutex::new(BTreeMap::<String, String>::new()));
     let mut selected_chat: Option<String> = None;
@@ -3074,9 +3077,12 @@ async fn worker(
             hub = None;
             let was_ready = session_ready;
             session_ready = false;
-            *chat_transport = None;
+            if !conn_fsm.has_ticket() {
+                *chat_transport = None;
+            }
             chat_retry.clear();
             ping_probe.reset_on_disconnect();
+            ping_diag.reset();
             update(UiEvent::Ping(None));
             let next_state = conn_fsm.on_transport_dropped(was_ready, std::time::Instant::now());
             zabor_native::flight_recorder::global().record(
@@ -3163,6 +3169,7 @@ async fn worker(
                         }
                         match completed.result {
                             Ok((mut result, packets)) => {
+                                let mut file_offline_error = None;
                                 if let Some(connection) = hub.as_ref() {
                                     run_session!(
                                         work,
@@ -3177,22 +3184,30 @@ async fn worker(
                                     if let (Some(engine), account::ChatResult::View(view)) =
                                         (chat.as_mut(), &result)
                                     {
-                                        if !engine.peer_ready(&view.peer) {
-                                            let _ = flush_offline_outbox(
+                                        let peer = view.peer.clone();
+                                        let peer_online = online_friends.contains(&peer)
+                                            || chat_transport
+                                                .as_ref()
+                                                .is_some_and(|transport| transport.control_open(&peer));
+                                        if (!peer_online || !engine.peer_ready(&peer))
+                                            && !engine.key_changed(&peer)
+                                        {
+                                            if let Err(error) = flush_offline_outbox(
                                                 &work,
                                                 connection,
                                                 engine,
-                                                &view.peer,
+                                                &peer,
                                                 &chat_epoch,
                                             )
-                                            .await;
-                                            publish_chat_view(
-                                                &work,
-                                                engine,
-                                                chat_transport.as_ref(),
-                                                &view.peer,
-                                                session_ready,
-                                            );
+                                            .await
+                                            {
+                                                file_offline_error = Some(error);
+                                            }
+                                        }
+                                        if let Ok(fresh) =
+                                            account::ChatView::from_engine(engine, &peer, now_ms())
+                                        {
+                                            result = account::ChatResult::View(Box::new(fresh));
                                         }
                                     }
                                 }
@@ -3200,12 +3215,16 @@ async fn worker(
                                     let direct = chat_transport.as_ref().is_some_and(|transport| {
                                         transport.control_open(&view.peer)
                                     });
+                                    let relay_only = chat_transport
+                                        .as_ref()
+                                        .map(ChatTransport::relay_only)
+                                        .unwrap_or_else(|| audio_preferences.relay_only());
                                     let relay = hub.is_some()
                                         && session_ready
                                         && chat
                                             .as_ref()
                                             .is_some_and(|engine| engine.peer_ready(&view.peer));
-                                    view.connection(direct, relay);
+                                    view.connection(direct, relay_only, relay);
                                     work.publish(UiEvent::Chat(view.clone()));
                                     if let Some(control) = control.as_ref().filter(|control| {
                                         !registration || control.original().is_none()
@@ -3229,7 +3248,11 @@ async fn worker(
                                         .controls
                                         .retire(control, Err(account::Error::Cancelled));
                                 }
-                                work.finish_account(&mut reply, Ok(account::Outcome::Chat(result)));
+                                if let Some(error) = file_offline_error {
+                                    work.finish_account(&mut reply, Err(error));
+                                } else {
+                                    work.finish_account(&mut reply, Ok(account::Outcome::Chat(result)));
+                                }
                             }
                             Err(error) => {
                                 if let Some(control) = &control {
@@ -3450,17 +3473,15 @@ async fn worker(
                 let (ticket, result) = result;
                 if session_ready && hub.as_ref().is_some_and(HubConnection::is_connected) {
                     ping_probe.record_control(result);
-                    let bucket = match result {
-                        Some(ms) if ms < 50 => "ok_lt50",
-                        Some(ms) if ms < 150 => "ok_lt150",
-                        Some(_) => "ok_ge150",
-                        None => "timeout",
-                    };
-                    zabor_native::flight_recorder::global().record(
-                        zabor_native::flight_recorder::DiagnosticEventKind::PingBucket,
-                        bucket,
-                        "control",
-                    );
+                    if let Some((code, detail)) =
+                        ping_diag.record(result, std::time::Instant::now())
+                    {
+                        zabor_native::flight_recorder::global().record(
+                            zabor_native::flight_recorder::DiagnosticEventKind::PingBucket,
+                            code,
+                            &detail,
+                        );
+                    }
                     SessionWork::new(&intents, ticket, &stop, update.as_ref()).publish(UiEvent::Ping(result));
                 }
                 continue;
@@ -3539,8 +3560,8 @@ async fn worker(
                             let previous = session_work.commit(|| {
                                 let previous = friends.clone();
                                 if matches!(event.target.as_str(), "FriendAdded" | "FriendRequestAccepted") {
-                                    if let Some(user) = event.arguments.first().and_then(|value| serde_json::from_value::<zabor_native::auth::User>(value.clone()).ok()) { if !user.id.is_empty() && current_user.as_ref().is_none_or(|owner| owner.id != user.id) && !friends.contains(&user.id) { friends.push(user.id); } }
-                                } else if let Some(id) = event.arguments.first().and_then(serde_json::Value::as_str) { friends.retain(|friend| friend != id); if selected_chat.as_deref() == Some(id) { selected_chat = None; } }
+                                    if let Some(user) = event.arguments.first().and_then(|value| serde_json::from_value::<zabor_native::auth::User>(value.clone()).ok()) { if !user.id.is_empty() && current_user.as_ref().is_none_or(|owner| owner.id != user.id) { if !friends.contains(&user.id) { friends.push(user.id.clone()); } if user.is_online { online_friends.insert(user.id); } else { online_friends.remove(&user.id); } } }
+                                } else if let Some(id) = event.arguments.first().and_then(serde_json::Value::as_str) { friends.retain(|friend| friend != id); online_friends.remove(id); if selected_chat.as_deref() == Some(id) { selected_chat = None; } }
                                 previous
                             });
                             let Some(previous) = previous else { continue; };
@@ -3661,6 +3682,7 @@ async fn worker(
                                 .map(|user| user.id)
                                 .filter(|peer| friends.iter().any(|friend| friend == peer));
                             if let Some(peer) = peer {
+                                online_friends.insert(peer.clone());
                                 chat_retry.remove(&peer);
                                 let sync_now = now_ms() as u64;
                                 chat_sync.set_epoch(chat_epoch.clone());
@@ -3689,6 +3711,8 @@ async fn worker(
                                 if run_session!(session_work, async {
                                     let Some(connection) = hub.clone() else { return; };
                                     let Some(engine) = chat.as_mut() else { return; };
+                                    let _ = engine.restore_peer_files_available(&peer);
+                                    let _ = engine.ensure_peer_key_from_store(&peer);
                                     let mut packets = Vec::new();
                                     if let Ok(packet) = engine.open(&peer) { packets.push(packet); }
                                     if let Ok(Some(packet)) = engine.sync_request(&peer) { packets.push(packet); }
@@ -3696,6 +3720,7 @@ async fn worker(
                                     send_chat_packets(&session_work, &connection, chat_transport.as_ref(), &chat_epoch, packets).await;
                                     if let Some(transport) = chat_transport.as_mut() { let _ = transport.connect(&connection, &peer).await; }
                                     publish_chat_view(&session_work, engine, chat_transport.as_ref(), &peer, true);
+                                    auto_cache_peer_images(&session_work, &connection, engine, chat_transport.as_mut(), &chat_epoch, &peer).await;
                                 }).is_none() {
                                     continue;
                                 }
@@ -3708,6 +3733,7 @@ async fn worker(
                                 .filter(|peer| friends.iter().any(|friend| friend == peer))
                                 .map(str::to_owned);
                             if let Some(peer) = peer {
+                                online_friends.remove(&peer);
                                 if run_session!(session_work, async {
                                     if let Some(transport) = chat_transport.as_mut() { transport.disconnect_peer(&peer); }
                                     if let Some(jobs) = file_jobs.as_mut() { jobs.disconnect(&peer); }
@@ -3880,13 +3906,28 @@ async fn worker(
                                 match engine.receive(peer, payload, now_ms()) {
                                     Ok(packets) => {
                                         send_chat_packets(&session_work, hub, chat_transport.as_ref(), &chat_epoch, packets).await;
+                                        if engine.has_file_requests() {
+                                            if let Some(transport) = chat_transport.as_mut() {
+                                                for req_peer in engine.file_request_peers() {
+                                                    let _ = transport.reconnect_files(hub, &req_peer).await;
+                                                }
+                                            }
+                                        }
                                         if selected_chat.as_deref() == Some(peer) {
-                                            if let Ok(packets) = engine.mark_read(peer, now_ms()) { send_chat_packets(&session_work, hub, chat_transport.as_ref(), &chat_epoch, packets).await; }
+                                            if let Ok(packets) = engine.mark_read(peer, now_ms()) {
+                                                if !packets.is_empty() && !send_chat_packets(&session_work, hub, chat_transport.as_ref(), &chat_epoch, packets).await {
+                                                    engine.clear_read_sent(peer);
+                                                }
+                                            }
                                             if let Ok(messages) = engine.messages(peer, now_ms()) { update(UiEvent::ChatMessages(peer.into(), messages, false)); }
                                         }
                                         publish_chat_view(&session_work, engine, chat_transport.as_ref(), peer, true);
+                                        auto_cache_peer_images(&session_work, hub, engine, chat_transport.as_mut(), &chat_epoch, peer).await;
                                     },
-                                    Err(ChatError::Identity) => update(UiEvent::Toast("chat.keyChanged")),
+                                    Err(ChatError::Identity) => {
+                                        update(UiEvent::Toast("chat.keyChanged"));
+                                        publish_chat_view(&session_work, engine, chat_transport.as_ref(), peer, true);
+                                    },
                                     Err(error) => zabor_native::flight_recorder::global().record(
                                         zabor_native::flight_recorder::DiagnosticEventKind::Chat,
                                         error.code(),
@@ -3950,10 +3991,22 @@ async fn worker(
                                 work.publish(UiEvent::VoiceEnded);
                             }
                         }
-                        let lazy_avatar_fetch = if event.target == "SyncFullChannelState" && session_ready {
+                        let lazy_avatar_fetch = if session_ready {
                             if let (Some(hub_conn), Some(first)) = (hub.clone(), event.arguments.first()) {
-                                if let Ok(parsed) = serde_json::from_value::<BTreeMap<String, Vec<zabor_native::auth::User>>>(first.clone()) {
-                                    let candidates = zabor_native::roster::missing_avatar_requests(&parsed);
+                                let candidates: Vec<(String, String)> = match event.target.as_str() {
+                                    "SyncFullChannelState" => serde_json::from_value::<BTreeMap<String, Vec<zabor_native::auth::User>>>(first.clone())
+                                        .map(|parsed| zabor_native::roster::missing_avatar_requests(&parsed))
+                                        .unwrap_or_default(),
+                                    "UserJoinedChannel" | "UserJoined" => serde_json::from_value::<zabor_native::auth::User>(first.clone())
+                                        .ok()
+                                        .filter(|user| !user.id.is_empty() && user.avatar_base64.is_none())
+                                        .and_then(|user| user.avatar_hash.filter(|hash| !hash.is_empty()).map(|hash| vec![(user.id, hash)]))
+                                        .unwrap_or_default(),
+                                    _ => Vec::new(),
+                                };
+                                if candidates.is_empty() {
+                                    None
+                                } else {
                                     let mut to_fetch = Vec::new();
                                     if let Ok(mut guard) = avatar_hashes.lock() {
                                         for (id, hash) in candidates {
@@ -3974,8 +4027,6 @@ async fn worker(
                                     } else {
                                         None
                                     }
-                                } else {
-                                    None
                                 }
                             } else {
                                 None
@@ -4038,7 +4089,12 @@ async fn worker(
                 match event {
                     MediaEvent::Connection { peer, state, .. } => {
                         if voice.as_ref().is_some_and(|voice| voice.has_original_peer(&peer, &lifetime)) {
-                            work.publish_peer(&lifetime, UiEvent::VoicePeer(peer, state.into()));
+                            work.publish_peer(&lifetime, UiEvent::VoicePeer(peer.clone(), state.into()));
+                            if state == libwebrtc::peer_connection::PeerConnectionState::Failed {
+                                if let (Some(voice), Some(hub)) = (voice.as_mut(), hub.as_ref().filter(|_| session_ready)) {
+                                    let _ = voice.recover_failed_peer(hub, &peer).await;
+                                }
+                            }
                         }
                     },
                     MediaEvent::Ice { peer, payload, .. } => { if let Some(hub) = hub.as_ref().filter(|_| session_ready) { let _ = work.send_peer(&lifetime, hub, "SendIceCandidate", vec![json!(peer), json!(payload)]).await; } },
@@ -4095,7 +4151,6 @@ async fn worker(
                 let Some(completion) = completion else { continue; };
                 let ChatSyncCompletion { task, ticket, result } = completion;
                 let now = now_ms() as u64;
-                let mut applied = 0_usize;
                 if intents.is_current(ticket, IntentScope::Session) && task.epoch == chat_epoch {
                     if let (Some(connection), Some(profile), Some(engine)) =
                         (hub.as_ref(), profile.as_ref(), chat.as_mut())
@@ -4110,7 +4165,45 @@ async fn worker(
                                 &chat_epoch,
                                 fetched,
                             ) {
-                                Ok(applied_count) => applied = applied_count,
+                                Ok((_, affected_peers, reply_packets)) => {
+                                    if !reply_packets.is_empty() {
+                                        let _ = send_chat_packets(
+                                            &session_work,
+                                            connection,
+                                            chat_transport.as_ref(),
+                                            &chat_epoch,
+                                            reply_packets,
+                                        )
+                                        .await;
+                                    }
+                                    let mut peers = affected_peers;
+                                    if let Some(peer) = selected_chat.clone() {
+                                        peers.insert(peer);
+                                    }
+                                    if let Some(peer) = task.peer.clone() {
+                                        peers.insert(peer);
+                                    }
+                                    for peer in peers {
+                                        publish_chat_view(
+                                            &session_work,
+                                            engine,
+                                            chat_transport.as_ref(),
+                                            &peer,
+                                            connection.is_connected(),
+                                        );
+                                        if online_friends.contains(&peer) {
+                                            auto_cache_peer_images(
+                                                &session_work,
+                                                connection,
+                                                engine,
+                                                chat_transport.as_mut(),
+                                                &chat_epoch,
+                                                &peer,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
                                 Err(error) => {
                                     zabor_native::flight_recorder::global().record(
                                         zabor_native::flight_recorder::DiagnosticEventKind::Chat,
@@ -4141,17 +4234,6 @@ async fn worker(
                                 "chat_prekeys_upload_failed",
                                 error.code(),
                             );
-                        }
-                        if applied > 0 {
-                            for peer in selected_chat.clone().into_iter().chain(task.peer.clone()) {
-                                publish_chat_view(
-                                    &session_work,
-                                    engine,
-                                    chat_transport.as_ref(),
-                                    &peer,
-                                    connection.is_connected(),
-                                );
-                            }
                         }
                     }
                 }
@@ -4195,12 +4277,17 @@ async fn worker(
                     let peer = match event {
                         FileEvent::Staged { peer, file } => {
                             match file {
-                                Ok(file) => match engine.send_file(&peer, file.info().clone(), now_ms()) {
+                                Ok(file) => {
+                                    let peer_online = online_friends.contains(&peer)
+                                        || chat_transport
+                                            .as_ref()
+                                            .is_some_and(|transport| transport.control_open(&peer));
+                                    match engine.send_file_for_delivery(&peer, file.info().clone(), now_ms(), peer_online) {
                                     Ok(packets) => {
                                         file.commit();
                                         if let Some(hub) = &hub {
                                             send_chat_packets(&session_work, hub, chat_transport.as_ref(), &chat_epoch, packets).await;
-                                            if !engine.peer_ready(&peer) {
+                                            if (!peer_online || !engine.peer_ready(&peer)) && !engine.key_changed(&peer) {
                                                 let _ = flush_offline_outbox(
                                                     &session_work,
                                                     hub,
@@ -4209,17 +4296,19 @@ async fn worker(
                                                     &chat_epoch,
                                                 )
                                                 .await;
-                                                publish_chat_view(
-                                                    &session_work,
-                                                    engine,
-                                                    chat_transport.as_ref(),
-                                                    &peer,
-                                                    session_ready,
-                                                );
                                             }
+                                            publish_chat_view(
+                                                &session_work,
+                                                engine,
+                                                chat_transport.as_ref(),
+                                                &peer,
+                                                session_ready,
+                                            );
                                         }
                                     },
+                                    Err(ChatError::Identity) => update(UiEvent::Toast("chat.keyChanged")),
                                     Err(_) => update(UiEvent::Toast("chat.file.failed")),
+                                    }
                                 },
                                 Err(_) => update(UiEvent::Toast("chat.file.failed")),
                             }
@@ -4265,6 +4354,7 @@ async fn worker(
                         }
                     })
                 } else { None };
+                let mut flush_completed = false;
                 if let (Some(received), Some(chat)) = (received, chat.as_ref()) {
                     match received {
                         Ok(((id, _, true), receipt)) => {
@@ -4287,17 +4377,23 @@ async fn worker(
                                 }
                             }
                             publish_chat_view(&work, chat, chat_transport.as_ref(), &peer, hub.is_some() && session_ready);
-                            if let Ok(messages) = chat.messages(&peer, now_ms()) { work.publish(UiEvent::ChatMessages(peer, messages, false)); }
+                            if let Ok(messages) = chat.messages(&peer, now_ms()) { work.publish(UiEvent::ChatMessages(peer.clone(), messages, false)); }
+                            flush_completed = true;
                         },
                         Err(ChatError::Storage) => {
                             work.publish(UiEvent::Toast("chat.file.failed"));
                             publish_chat_view(&work, chat, chat_transport.as_ref(), &peer, hub.is_some() && session_ready);
-                            if let Ok(messages) = chat.messages(&peer, now_ms()) { work.publish(UiEvent::ChatMessages(peer, messages, false)); }
+                            if let Ok(messages) = chat.messages(&peer, now_ms()) { work.publish(UiEvent::ChatMessages(peer.clone(), messages, false)); }
                         },
                         _ => {},
                     }
                 }
                 if let Some(control) = completed.control { chat_io.controls.processed(&control); }
+                if flush_completed {
+                    if let (Some(connection), Some(engine)) = (hub.as_ref().filter(|hub| hub.is_connected()), chat.as_mut()) {
+                        auto_cache_peer_images(&work, connection, engine, chat_transport.as_mut(), &chat_epoch, &peer).await;
+                    }
+                }
                 continue;
             },
             completed = async { if !pending_appends.is_empty() { pending_appends.next().await } else { std::future::pending().await } } => {
@@ -4400,6 +4496,7 @@ async fn worker(
                             if let Ok(mut deletions) = chat.pending_deletions(&peer, now_ms()) { packets.append(&mut deletions); }
                             send_chat_packets(&session_work, hub, chat_transport.as_ref(), &chat_epoch, packets).await;
                             publish_chat_view(&session_work, chat, chat_transport.as_ref(), &peer, true);
+                            auto_cache_peer_images(&session_work, hub, chat, chat_transport.as_mut(), &chat_epoch, &peer).await;
                         },
                         ChatTransportEvent::Text(peer, payload) => {
                             chat_retry.remove(&peer);
@@ -4407,17 +4504,33 @@ async fn worker(
                             let observed_text = payload.contains("during original held incoming IO");
                             #[cfg(test)]
                             if observed_text { chat_io.incoming_text[0].fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
-                            if let Ok(packets) = chat.receive_direct(&peer, &payload, now_ms()) {
-                                #[cfg(test)]
-                                if observed_text { chat_io.incoming_text[1].fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
-                                send_chat_packets(&session_work, hub, chat_transport.as_ref(), &chat_epoch, packets).await;
-                                if selected_chat.as_deref() == Some(peer.as_str()) {
-                                    if let Ok(packets) = chat.mark_read(&peer, now_ms()) { send_chat_packets(&session_work, hub, chat_transport.as_ref(), &chat_epoch, packets).await; }
-                                    if let Ok(messages) = chat.messages(&peer, now_ms()) { update(UiEvent::ChatMessages(peer.clone(), messages, false)); }
+                            match chat.receive_direct(&peer, &payload, now_ms()) {
+                                Ok(packets) => {
+                                    #[cfg(test)]
+                                    if observed_text { chat_io.incoming_text[1].fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
+                                    send_chat_packets(&session_work, hub, chat_transport.as_ref(), &chat_epoch, packets).await;
+                                    if selected_chat.as_deref() == Some(peer.as_str()) {
+                                        if let Ok(packets) = chat.mark_read(&peer, now_ms()) {
+                                            if !packets.is_empty() && !send_chat_packets(&session_work, hub, chat_transport.as_ref(), &chat_epoch, packets).await {
+                                                chat.clear_read_sent(&peer);
+                                            }
+                                        }
+                                        if let Ok(messages) = chat.messages(&peer, now_ms()) { update(UiEvent::ChatMessages(peer.clone(), messages, false)); }
+                                    }
+                                    publish_chat_view(&session_work, chat, chat_transport.as_ref(), &peer, true);
+                                    auto_cache_peer_images(&session_work, hub, chat, chat_transport.as_mut(), &chat_epoch, &peer).await;
+                                    #[cfg(test)]
+                                    if observed_text { chat_io.incoming_text[2].fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
                                 }
-                                publish_chat_view(&session_work, chat, chat_transport.as_ref(), &peer, true);
-                                #[cfg(test)]
-                                if observed_text { chat_io.incoming_text[2].fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
+                                Err(ChatError::Identity) => {
+                                    update(UiEvent::Toast("chat.keyChanged"));
+                                    publish_chat_view(&session_work, chat, chat_transport.as_ref(), &peer, true);
+                                }
+                                Err(error) => zabor_native::flight_recorder::global().record(
+                                    zabor_native::flight_recorder::DiagnosticEventKind::Chat,
+                                    error.code(),
+                                    "receive_chat_direct",
+                                ),
                             }
                         },
                         ChatTransportEvent::Binary(peer, frame) => {
@@ -4545,7 +4658,8 @@ async fn worker(
                                             }
                                         }
                                         publish_chat_view(&session_work, chat, chat_transport.as_ref(), &peer, true);
-                                        if let Ok(messages) = chat.messages(&peer, now_ms()) { update(UiEvent::ChatMessages(peer, messages, false)); }
+                                        if let Ok(messages) = chat.messages(&peer, now_ms()) { update(UiEvent::ChatMessages(peer.clone(), messages, false)); }
+                                        auto_cache_peer_images(&session_work, hub, chat, chat_transport.as_mut(), &chat_epoch, &peer).await;
                                     } else {
                                         let percent = (progress * 100.0) as i32;
                                         if file_progress.insert((peer.clone(), id.clone()), percent) != Some(percent) {
@@ -4560,7 +4674,10 @@ async fn worker(
                                 Err(_) => {},
                             }
                         },
-                        ChatTransportEvent::FilesReady(_) => {},
+                        ChatTransportEvent::FilesReady(peer) => {
+                            publish_chat_view(&session_work, chat, chat_transport.as_ref(), &peer, true);
+                            auto_cache_peer_images(&session_work, hub, chat, chat_transport.as_mut(), &chat_epoch, &peer).await;
+                        },
                         ChatTransportEvent::FilesIncompatible(peer) => {
                             if let Some(jobs) = file_jobs.as_mut() { jobs.disconnect(&peer); }
                             let packets = chat.reject_file_protocol(&peer, now_ms());
@@ -4758,8 +4875,14 @@ async fn worker(
                 &action,
                 account::FileAction::PickAndSend { .. }
                     | account::FileAction::StageDropped { .. }
+                    | account::FileAction::SendPastedImage { .. }
                     | account::FileAction::Request { .. }
+                    | account::FileAction::Cache { .. }
             );
+            let file_peer_online = online_friends.contains(&file_peer)
+                || chat_transport
+                    .as_ref()
+                    .is_some_and(|transport| transport.control_open(&file_peer));
             if account_file.is_some() {
                 work.finish_account(&mut account_reply, Err(account::Error::FileBusy));
                 continue;
@@ -4782,7 +4905,8 @@ async fn worker(
                     action,
                     binding,
                     stop.clone(),
-                ),
+                )
+                .map(|work| work.with_peer_online(file_peer_online)),
                 _ => Err(account::Error::FileUnavailable),
             };
             match result {
@@ -4821,9 +4945,16 @@ async fn worker(
             let offline_outbox = matches!(
                 &action,
                 account::ChatAction::SendText { .. }
+                    | account::ChatAction::MarkRead { .. }
                     | account::ChatAction::Delete { .. }
                     | account::ChatAction::Clear { .. }
             );
+            let peer_online = action_peer.as_deref().is_none_or(|peer| {
+                online_friends.contains(peer)
+                    || chat_transport
+                        .as_ref()
+                        .is_some_and(|transport| transport.control_open(peer))
+            });
             let opening_peer = match &action {
                 account::ChatAction::Open { peer } => Some(peer.clone()),
                 _ => None,
@@ -4941,7 +5072,7 @@ async fn worker(
             _account_span.step(crate::file_trace::Step::Native);
             let result = run_session!(
                 session_work,
-                chat_io.account(resources, action, owner, authority)
+                chat_io.account(resources, action, owner, peer_online, authority)
             );
             if let Some(result) = result {
                 match result {
@@ -4974,6 +5105,7 @@ async fn worker(
                                             match sync_offline_inbox(
                                                 &session_work,
                                                 connection,
+                                                chat_transport.as_ref(),
                                                 engine,
                                                 profile,
                                                 &mut chat_prekeys,
@@ -5007,7 +5139,7 @@ async fn worker(
                                                 }
                                             }
                                         }
-                                        if !engine.peer_ready(peer) && (repinning_peer.is_some() || !engine.key_changed(peer)) {
+                                        if (!peer_online || !engine.peer_ready(peer)) && (repinning_peer.is_some() || !engine.key_changed(peer)) {
                                             if let Err(error) = flush_offline_outbox(
                                                 &session_work,
                                                 connection,
@@ -5020,7 +5152,7 @@ async fn worker(
                                                 offline_error = Some(error);
                                             }
                                         }
-                                    } else if offline_error.is_none() && offline_outbox && !engine.peer_ready(peer) {
+                                    } else if offline_error.is_none() && offline_outbox && (!peer_online || !engine.peer_ready(peer)) {
                                         if let Err(error) = flush_offline_outbox(
                                             &session_work,
                                             connection,
@@ -5068,8 +5200,11 @@ async fn worker(
                                             packets
                                         )
                                     );
+                                    if let Some(peer) = &opening_peer {
+                                        selected_chat = Some(peer.clone());
+                                    }
                                     if let (Some(peer), Some(transport)) =
-                                        (opening_peer.as_deref(), chat_transport.as_mut())
+                                        (opening_peer.as_deref().or(repinning_peer.as_deref()), chat_transport.as_mut())
                                     {
                                         run_session!(
                                             session_work,
@@ -5124,12 +5259,16 @@ async fn worker(
                                             transport.control_open(&view.peer)
                                         })
                                     };
+                                    let relay_only = chat_transport
+                                        .as_ref()
+                                        .map(ChatTransport::relay_only)
+                                        .unwrap_or_else(|| audio_preferences.relay_only());
                                     let relay = hub.is_some()
                                         && session_ready
                                         && chat
                                             .as_ref()
                                             .is_some_and(|engine| engine.peer_ready(&view.peer));
-                                    view.connection(direct, relay);
+                                    view.connection(direct, relay_only, relay);
                                     #[cfg(debug_assertions)]
                                     _account_span.step(crate::file_trace::Step::ViewClone);
                                     let published = view.clone();
@@ -5304,9 +5443,10 @@ async fn worker(
                     }
                 }
             }
-            let speaking = audio_controls.speaking.load(Ordering::Acquire)
-                && !audio_controls.effectively_muted();
-            let Some(speaking_user) = work.commit_resource(voice_ticket, || {
+            let muted = audio_controls.effectively_muted();
+            let speaking = audio_controls.speaking.load(Ordering::Acquire) && !muted;
+            let Some((speaking_user, target)) = work.commit_resource(voice_ticket, || {
+                speaking_release = None;
                 let mut speaking_user = None;
                 if local_speaking != speaking {
                     local_speaking = speaking;
@@ -5315,28 +5455,16 @@ async fn worker(
                         speaking_user = Some(user.id.clone());
                     }
                 }
-                speaking_user
+                (speaking_user, speaking)
             }) else {
                 continue;
             };
             if let Some(user) = speaking_user {
                 work.publish(UiEvent::Hub(HubEvent {
                     target: "UserSpeaking".into(),
-                    arguments: vec![json!(user), json!(speaking)],
+                    arguments: vec![json!(user), json!(target)],
                 }));
             }
-            let now = tokio::time::Instant::now();
-            let Some(target) = work.commit_resource(voice_ticket, || {
-                if speaking {
-                    speaking_release = None;
-                } else if sent_speaking && speaking_release.is_none() {
-                    speaking_release = Some(now + Duration::from_millis(120));
-                }
-                speaking
-                    || (sent_speaking && speaking_release.is_some_and(|deadline| now < deadline))
-            }) else {
-                continue;
-            };
             if target != sent_speaking {
                 if let Some(hub) = hub.as_ref().filter(|_| session_ready) {
                     let result = work
@@ -5513,6 +5641,7 @@ async fn worker(
         if matches!(command, Command::Logout) {
             conn_fsm.on_force_logout();
             ping_probe.reset_on_disconnect();
+            ping_diag.reset();
             intents.mark_logout_started(command_ticket);
             let clearing = session_io.clear(command_ticket);
             let logout_work = SessionWork::new(&intents, command_ticket, &stop, update.as_ref());
@@ -5540,7 +5669,10 @@ async fn worker(
                     session_ready = false;
                     saved_owner = None;
                     resume_failure = None;
+                    chat_ice.clear();
+                    chat_ice_expires_at = None;
                     channels.clear();
+                    online_friends.clear();
                     chat_retry.clear();
                     if let Ok(mut guard) = avatar_hashes.lock() { guard.clear(); }
                     (
@@ -5876,11 +6008,16 @@ async fn worker(
                             resume_failure = Some(account::Error::Auth(error.clone()));
                         }
                         if saved_credentials.is_some() && error != AuthError::ClientRejected {
-                            retry_attempt = retry_attempt.saturating_add(1);
-                            retry_at = Some(
-                                tokio::time::Instant::now()
-                                    + Duration::from_secs((2_u64 << retry_attempt.min(4)).min(30)),
-                            );
+                            let delay = if conn_fsm.has_ticket() {
+                                let seed = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |d| d.subsec_nanos() as u64);
+                                conn_fsm.next_backoff(seed)
+                            } else {
+                                retry_attempt = retry_attempt.saturating_add(1);
+                                Duration::from_secs((2_u64 << retry_attempt.min(4)).min(30))
+                            };
+                            retry_at = Some(tokio::time::Instant::now() + delay);
                         }
                     });
                     connection_work.finish_account(
@@ -5923,33 +6060,58 @@ async fn worker(
                     let epoch = payload.get("epoch").and_then(Value::as_u64).unwrap_or(1);
                     if is_resumed {
                         if let Some(next_token) = next_token {
-                            conn_fsm.on_resumed(next_token, epoch);
-                            let committed = resume_work.commit(|| {
-                                session_ready = true;
-                                resume_failure = None;
-                                retry_attempt = 0;
-                                retry_at = None;
-                            });
-                            if committed.is_some() {
-                                zabor_native::flight_recorder::global().record(
-                                    zabor_native::flight_recorder::DiagnosticEventKind::ResumeResult,
-                                    "resumed",
-                                    "voice_session",
-                                );
-                                resume_work.publish(UiEvent::Connected);
-                                if matches!(command, Command::ResumeSession) {
-                                    let res = current_user
-                                        .as_ref()
-                                        .map(|u| account::Outcome::SessionResumed(Some(u.id.clone())))
-                                        .ok_or(account::Error::Auth(AuthError::Network));
-                                    resume_work.finish_account(&mut account_reply, res);
+                            if let Some(user_id) = current_user.as_ref().map(|u| u.id.clone()) {
+                                let committed = resume_work.commit(|| {
+                                    if !audio_preferences.reattach_session(&user_id, connection.clone()) {
+                                        return false;
+                                    }
+                                    session_ready = true;
+                                    resume_failure = None;
+                                    retry_attempt = 0;
+                                    retry_at = None;
+                                    true
+                                });
+                                if committed == Some(true) {
+                                    conn_fsm.on_resumed(next_token, epoch);
+                                    zabor_native::flight_recorder::global().record(
+                                        zabor_native::flight_recorder::DiagnosticEventKind::ResumeResult,
+                                        "resumed",
+                                        "voice_session",
+                                    );
+                                    resume_work.publish(UiEvent::Connected);
+                                    if let Some(engine) = chat.as_ref() {
+                                        let mut refresh_peers: BTreeSet<String> = online_friends
+                                            .iter()
+                                            .filter(|peer| friends.contains(peer))
+                                            .cloned()
+                                            .collect();
+                                        if let Some(peer) = selected_chat.as_ref().filter(|peer| friends.contains(peer)) {
+                                            refresh_peers.insert(peer.clone());
+                                        }
+                                        for peer in refresh_peers {
+                                            publish_chat_view(&resume_work, engine, chat_transport.as_ref(), &peer, true);
+                                        }
+                                        if let (Some(peer), Some(transport)) = (selected_chat.clone(), chat_transport.as_mut()) {
+                                            if online_friends.contains(&peer) && !transport.control_open(&peer) {
+                                                let _ = run_session!(resume_work, transport.connect(&connection, &peer));
+                                            }
+                                        }
+                                    }
+                                    if matches!(command, Command::ResumeSession) {
+                                        let res = current_user
+                                            .as_ref()
+                                            .map(|u| account::Outcome::SessionResumed(Some(u.id.clone())))
+                                            .ok_or(account::Error::Auth(AuthError::Network));
+                                        resume_work.finish_account(&mut account_reply, res);
+                                    }
+                                    continue;
                                 }
-                                continue;
                             }
                         }
                     }
                 }
                 conn_fsm.on_session_expired();
+                *chat_transport = None;
                 zabor_native::flight_recorder::global().record(
                     zabor_native::flight_recorder::DiagnosticEventKind::ResumeResult,
                     "expired_fallback",
@@ -6017,7 +6179,17 @@ async fn worker(
                                 serde_json::from_value(value["iceServers"].clone()).ok()
                             })
                             .unwrap_or_default();
+                        chat_ice_expires_at = data
+                            .ice_config
+                            .as_ref()
+                            .and_then(|value| value["expiresAtUnixMs"].as_u64());
                         channels = data.channels.clone();
+                        online_friends = data
+                            .friends
+                            .iter()
+                            .filter(|friend| friend.is_online)
+                            .map(|friend| friend.id.clone())
+                            .collect();
                         std::mem::replace(
                             &mut friends,
                             data.friends
@@ -6049,6 +6221,32 @@ async fn worker(
                         auth_work.publish(UiEvent::Toast("validation.sessionSaveError"));
                     }
                     auth_work.publish(UiEvent::SignedIn(data));
+                    if let Some(transport) = chat_transport.as_mut() {
+                        let _ = transport.configure_ice(chat_ice.clone(), audio_preferences.relay_only());
+                    } else if let Some(user) = &current_user {
+                        *chat_transport = ChatTransport::with_stop(
+                            user.id.clone(),
+                            friends.iter().cloned(),
+                            chat_ice.clone(),
+                            audio_preferences.relay_only(),
+                            intents.session_token(iteration_ticket),
+                        )
+                        .map(|transport| chat_io.observe_transport(transport))
+                        .ok();
+                    }
+                    if let Some(engine) = chat.as_mut() {
+                        for friend in &friends {
+                            let _ = engine.ensure_peer_key_from_store(friend);
+                        }
+                        if let Some(peer) = selected_chat.clone() {
+                            publish_chat_view(&auth_work, engine, chat_transport.as_ref(), &peer, true);
+                            if online_friends.contains(&peer) {
+                                if let Some(transport) = chat_transport.as_mut() {
+                                    let _ = transport.connect(&connection, &peer).await;
+                                }
+                            }
+                        }
+                    }
                     let restore_work = voice_ticket
                         .map(|ticket| VoiceWork::new(&intents, ticket, &stop, update.as_ref()));
                     if let Some(session) = voice.as_ref() {
@@ -6161,6 +6359,7 @@ async fn worker(
                         saved_owner = None;
                         resume_failure = Some(error.clone());
                         channels.clear();
+                        online_friends.clear();
                         chat_retry.clear();
                         if let Ok(mut guard) = avatar_hashes.lock() { guard.clear(); }
                         (
@@ -6424,7 +6623,17 @@ async fn worker(
                                     serde_json::from_value(value["iceServers"].clone()).ok()
                                 })
                                 .unwrap_or_default();
+                            chat_ice_expires_at = data
+                                .ice_config
+                                .as_ref()
+                                .and_then(|value| value["expiresAtUnixMs"].as_u64());
                             channels = data.channels.clone();
+                            online_friends = data
+                                .friends
+                                .iter()
+                                .filter(|friend| friend.is_online)
+                                .map(|friend| friend.id.clone())
+                                .collect();
                             friends = data
                                 .friends
                                 .iter()
@@ -6502,6 +6711,12 @@ async fn worker(
                             let previous = work.commit(|| {
                                 let previous = std::mem::take(&mut friends);
                                 channels = data.channels.clone();
+                                online_friends = data
+                                    .friends
+                                    .iter()
+                                    .filter(|user| user.is_online)
+                                    .map(|user| user.id.clone())
+                                    .collect();
                                 friends = data.friends.iter().map(|user| user.id.clone()).collect();
                                 previous
                             });
@@ -6816,12 +7031,18 @@ async fn worker(
                         return Err(AuthError::Network);
                     };
                     if voice.is_none() {
-                        let (mut session, receiver) = VoiceSession::new(
+                        let cached_ice = (!chat_ice.is_empty()
+                            && chat_ice_expires_at.is_some_and(|exp| {
+                                exp > (now_ms().max(0) as u64).saturating_add(300_000)
+                            }))
+                        .then(|| chat_ice.clone());
+                        let (mut session, receiver) = VoiceSession::new_with_ice(
                             &connection,
                             user,
                             audio_preferences.relay_only(),
                             audio_controls.clone(),
                             audio_runtime.clone(),
+                            cached_ice,
                         )
                         .await
                         .map_err(|_| AuthError::Network)?;
@@ -7333,25 +7554,61 @@ async fn worker(
         if let Ok(UiEvent::Voice(_, users)) = &result {
             if let (Some(connection), Some(engine)) = (hub.as_ref(), chat.as_mut()) {
                 let local_id = current_user.as_ref().map(|u| u.id.as_str()).unwrap_or("");
-                let deadline = std::time::Instant::now() + Duration::from_millis(2000);
-                let mut updated = false;
-                for member in users {
-                    if member.id == local_id {
-                        continue;
+                let unpinned: Vec<String> = users
+                    .iter()
+                    .filter(|member| {
+                        member.id != local_id
+                            && friends.iter().any(|friend| friend == &member.id)
+                            && !udp_identity.as_ref().is_some_and(|id| id.has_peer(&member.id))
+                    })
+                    .map(|member| member.id.clone())
+                    .collect();
+                if !unpinned.is_empty() {
+                    let budget = Duration::from_millis(800);
+                    let fetches = unpinned.iter().map(|peer| {
+                        let conn = connection.clone();
+                        let peer_id = peer.clone();
+                        let stop_tok = stop.clone();
+                        async move {
+                            let fetched = tokio::select! {
+                                _ = stop_tok.cancelled() => return (peer_id, None),
+                                res = tokio::time::timeout(
+                                    budget,
+                                    invoke_identity_key(&conn, &peer_id, budget),
+                                ) => res,
+                            };
+                            (peer_id, fetched.ok().and_then(Result::ok))
+                        }
+                    });
+                    let results = futures_util::future::join_all(fetches).await;
+                    let mut updated = false;
+                    for (peer, maybe_value) in results {
+                        let Some(value) = maybe_value.filter(|v| !v.is_null()) else {
+                            continue;
+                        };
+                        let Ok(bundle) = serde_json::from_value::<zabor_native::chat_offline::RecipientBundle>(value) else {
+                            continue;
+                        };
+                        let Ok((fingerprint, canonical)) =
+                            zabor_native::chat_crypto::fingerprint_hex(&bundle.public_key_jwk)
+                        else {
+                            continue;
+                        };
+                        match engine.accept_peer_bundle(&peer, &fingerprint, &canonical) {
+                            Ok(true) => {
+                                updated = true;
+                            }
+                            Ok(false) => {
+                                let previous = engine.key_fingerprint(&peer).ok().flatten().unwrap_or_default();
+                                engine.mark_key_changed(&peer, previous, fingerprint, canonical.to_string());
+                                updated = true;
+                            }
+                            Err(_) => {}
+                        }
                     }
-                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                    if rem.is_zero() {
-                        break;
+                    if updated {
+                        sync_udp_identity(Some(engine), &mut udp_identity, voice.as_mut());
                     }
-                    let already_pinned =
-                        udp_identity.as_ref().is_some_and(|id| id.has_peer(&member.id));
-                    if !already_pinned {
-                        prefetch_peer_key(connection, engine, &member.id, rem, &stop).await;
-                        updated = true;
-                    }
-                }
-                if updated {
-                    sync_udp_identity(Some(engine), &mut udp_identity, voice.as_mut());
                 }
             }
         }
@@ -7636,7 +7893,7 @@ fn try_restore_audio_session(
         Ok(prepared) => prepared,
         Err(_) => None,
     };
-    Some(work.commit(|| {
+    let committed = work.commit(|| {
         if let Some(prepared) = &mut prepared {
             prepared.apply();
         }
@@ -7647,7 +7904,15 @@ fn try_restore_audio_session(
             .controls
             .set_server_state(data.user.is_server_muted, data.user.is_server_deafened);
         prepared.is_some()
-    }))
+    });
+    drop(prepared);
+    #[cfg(all(feature = "neural-dsp", not(test)))]
+    if committed == Some(true) {
+        if let Some(restored_settings) = preferences.settings() {
+            zabor_native::microphone::prewarm_hq_pipeline(restored_settings.voice_profile());
+        }
+    }
+    Some(committed)
 }
 
 #[cfg(all(test, feature = "native-ui"))]
@@ -8774,6 +9039,26 @@ fn start_chat_sync(
     });
 }
 
+async fn invoke_identity_key(
+    hub: &HubConnection,
+    peer: &str,
+    timeout: Duration,
+) -> Result<Value, zabor_native::hub::HubError> {
+    match hub
+        .invoke("GetChatIdentityKey", vec![json!(peer)], timeout)
+        .await
+    {
+        Ok(value) => Ok(value),
+        Err(zabor_native::hub::HubError::Server(msg))
+            if msg.contains("Method does not exist") || msg.contains("does not exist") =>
+        {
+            hub.invoke("GetChatPublicKey", vec![json!(peer)], timeout)
+                .await
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn fetch_chat_sync(
     hub: &HubConnection,
     known: BTreeSet<String>,
@@ -8810,7 +9095,7 @@ async fn fetch_chat_sync(
             }
             let fetched = tokio::select! {
                 _ = stop.cancelled() => return Err(ChatError::Storage),
-                result = hub.invoke("GetChatPublicKey", vec![json!(sender)], Duration::from_secs(8)) => result,
+                result = invoke_identity_key(hub, &sender, Duration::from_secs(8)) => result,
             };
             let Ok(value) = fetched else {
                 continue;
@@ -8847,10 +9132,15 @@ fn apply_fetched_offline(
     prekeys: &mut zabor_native::chat_crypto::ChatPreKeyStore,
     epoch: &str,
     fetched: Vec<ChatSyncFetch>,
-) -> Result<usize, ChatError> {
+) -> Result<(usize, BTreeSet<String>, Vec<zabor_native::chat::OutboundPacket>), ChatError> {
     let mut applied = 0_usize;
+    let mut affected_peers = BTreeSet::new();
+    let mut reply_packets = Vec::new();
     let mut acks = Vec::new();
     for item in fetched {
+        for envelope in &item.batch.envelopes {
+            affected_peers.insert(envelope.sender_id.clone());
+        }
         let mut lookups = BTreeMap::new();
         for envelope in &item.batch.envelopes {
             let sender = &envelope.sender_id;
@@ -8897,7 +9187,7 @@ fn apply_fetched_offline(
             }
             lookups.insert(sender, canonical.to_string());
         }
-        let outcome = zabor_native::chat_offline::apply_offline_envelopes(
+        let mut outcome = zabor_native::chat_offline::apply_offline_envelopes(
             engine,
             &item.batch.envelopes,
             &|sender: &str| lookups.get(sender).cloned(),
@@ -8906,6 +9196,7 @@ fn apply_fetched_offline(
             now_ms(),
         );
         applied += outcome.messages_applied + outcome.tombstones_applied;
+        reply_packets.extend(std::mem::take(&mut outcome.reply_packets));
         if !prekeys.unavailable {
             if let Ok(exported) = prekeys.export() {
                 profile
@@ -8927,7 +9218,7 @@ fn apply_fetched_offline(
             }
         });
     }
-    Ok(applied)
+    Ok((applied, affected_peers, reply_packets))
 }
 
 fn initialize_chat(
@@ -8993,6 +9284,9 @@ fn initialize_chat(
     let mut chat = ChatEngine::new(owner.into(), identity, store);
     chat.set_epoch(active_epoch.clone());
     chat.set_friends(friends.iter().cloned());
+    for friend in friends {
+        let _ = chat.ensure_peer_key_from_store(friend);
+    }
     let files_root = paths.chat_files(&active_epoch);
     chat.set_file_root(&files_root)?;
     chat.prune(now_ms(), &files_root)?;
@@ -9076,6 +9370,7 @@ async fn publish_chat_keys(
 async fn sync_offline_inbox(
     work: &SessionWork<'_>,
     hub: &HubConnection,
+    transport: Option<&ChatTransport>,
     engine: &mut ChatEngine,
     profile: &Profile,
     prekeys: &mut zabor_native::chat_crypto::ChatPreKeyStore,
@@ -9113,7 +9408,7 @@ async fn sync_offline_inbox(
                 continue;
             }
             let fetched_key = work
-                .run(hub.invoke("GetChatPublicKey", vec![json!(sender)], Duration::from_secs(8)))
+                .run(invoke_identity_key(hub, &sender, Duration::from_secs(8)))
                 .await;
             let Some(Ok(value)) = fetched_key else {
                 continue;
@@ -9156,7 +9451,7 @@ async fn sync_offline_inbox(
             lookups.insert(sender, canonical.to_string());
         }
         let owner = engine.owner().to_string();
-        let outcome = zabor_native::chat_offline::apply_offline_envelopes(
+        let mut outcome = zabor_native::chat_offline::apply_offline_envelopes(
             engine,
             &batch.envelopes,
             &|sender: &str| lookups.get(sender).cloned(),
@@ -9165,6 +9460,10 @@ async fn sync_offline_inbox(
             now_ms(),
         );
         applied += outcome.messages_applied + outcome.tombstones_applied;
+        if !outcome.reply_packets.is_empty() {
+            let replies = std::mem::take(&mut outcome.reply_packets);
+            let _ = send_chat_packets(work, hub, transport, epoch, replies).await;
+        }
         if !prekeys.unavailable {
             if let Ok(exported) = prekeys.export() {
                 profile
@@ -9278,7 +9577,7 @@ async fn prefetch_peer_key(
         _ = stop.cancelled() => return,
         res = tokio::time::timeout(
             timeout,
-            hub.invoke("GetChatPublicKey", vec![json!(peer)], timeout),
+            invoke_identity_key(hub, peer, timeout),
         ) => res,
     };
     let Ok(Ok(value)) = fetched else {
@@ -9308,12 +9607,14 @@ async fn ensure_peer_key(
     peer: &str,
 ) -> Result<(), account::Error> {
     let fetched = work
-        .run(hub.invoke("GetChatPublicKey", vec![json!(peer)], Duration::from_secs(8)))
+        .run(invoke_identity_key(hub, peer, Duration::from_secs(8)))
         .await;
     let Some(Ok(value)) = fetched else {
+        let _ = engine.ensure_peer_key_from_store(peer);
         return Ok(());
     };
     if value.is_null() {
+        let _ = engine.ensure_peer_key_from_store(peer);
         return Ok(());
     }
     let bundle: zabor_native::chat_offline::RecipientBundle =
@@ -9332,6 +9633,7 @@ async fn ensure_peer_key(
         engine.mark_key_changed(peer, previous, fingerprint, canonical.to_string());
         return Err(account::Error::ChatIdentity);
     }
+    let _ = engine.ensure_peer_key_from_store(peer);
     Ok(())
 }
 
@@ -9403,6 +9705,9 @@ async fn flush_offline_outbox(
                         .mark_offline_sent(peer, &id, now_ms())
                         .map_err(account::Error::from)?;
                 }
+                if let Some(read_seq) = item.read_sequence {
+                    engine.mark_read_sent(peer, read_seq);
+                }
             }
             "rejected_epoch" => return Err(account::Error::ChatEpochMismatch),
             "rejected_quota" => return Err(account::Error::ChatOfflineQueueFull),
@@ -9411,6 +9716,50 @@ async fn flush_offline_outbox(
         }
     }
     Ok(())
+}
+
+async fn auto_cache_peer_images(
+    work: &SessionWork<'_>,
+    hub: &HubConnection,
+    engine: &mut ChatEngine,
+    transport: Option<&mut ChatTransport>,
+    epoch: &str,
+    peer: &str,
+) {
+    if !work.is_current()
+        || engine.key_changed(peer)
+        || !engine.peer_ready(peer)
+        || engine.active_downloads_count() >= 4
+    {
+        return;
+    }
+    let Ok(ids) = engine.pending_auto_cache_images(peer, now_ms(), account::files::PREVIEW_LIMIT)
+    else {
+        return;
+    };
+    if ids.is_empty() {
+        return;
+    }
+    let Some(transport) = transport else {
+        return;
+    };
+    if !transport.files_open(peer) {
+        let _ = transport.reconnect_files(hub, peer).await;
+        return;
+    }
+    let mut packets = Vec::new();
+    for id in ids {
+        if engine.active_downloads_count() >= 4 {
+            break;
+        }
+        if let Ok((packet, _)) = engine.request_file_tracked(peer, &id, now_ms()) {
+            packets.push(packet);
+        }
+    }
+    if !packets.is_empty() {
+        send_chat_packets(work, hub, Some(transport), epoch, packets).await;
+        publish_chat_view(work, engine, Some(transport), peer, true);
+    }
 }
 
 async fn send_chat_packets(
@@ -9471,6 +9820,7 @@ fn publish_chat_view(
         Ok(mut view) => {
             view.connection(
                 transport.is_some_and(|transport| transport.control_open(peer)),
+                transport.is_some_and(ChatTransport::relay_only),
                 relay && engine.peer_ready(peer),
             );
             work.publish(UiEvent::Chat(Box::new(view)));

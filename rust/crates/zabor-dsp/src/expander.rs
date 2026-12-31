@@ -56,6 +56,8 @@ pub struct SoftExpander {
     speech_active: bool,
     manual_threshold_db: Option<f64>,
     initialized: bool,
+    hold_samples: usize,
+    hold_rem: usize,
 }
 
 impl Default for SoftExpander {
@@ -85,6 +87,8 @@ impl SoftExpander {
             speech_active: false,
             manual_threshold_db: None,
             initialized: false,
+            hold_samples: ((sr * 0.14).round() as usize).max(1),
+            hold_rem: 0,
         }
     }
 
@@ -118,6 +122,7 @@ impl SoftExpander {
         self.level_db = -100.0;
         self.speech_active = false;
         self.initialized = false;
+        self.hold_rem = 0;
     }
 
     pub fn is_speech_active(&self) -> bool {
@@ -169,10 +174,11 @@ impl SoftExpander {
         let (threshold_db, ratio, max_atten_db) = if let Some(manual) = self.manual_threshold_db {
             (manual, self.ratio, self.max_atten_db)
         } else {
+            let auto_atten = (self.max_atten_db * 0.55).clamp(-18.0, -10.0);
             (
-                (self.noise_floor_db + self.margin_db).clamp(-76.0, -44.0),
-                1.6,
-                -10.0,
+                (self.noise_floor_db + self.margin_db).clamp(-76.0, -40.0),
+                1.7,
+                auto_atten,
             )
         };
         self.level_db = frame_db as f32;
@@ -194,6 +200,14 @@ impl SoftExpander {
             self.env_sq += ec * (sq - self.env_sq);
             let env_db = lin_to_db(self.env_sq.sqrt());
             let target_gain_db = if env_db >= threshold_db {
+                self.hold_rem = self.hold_samples;
+                0.0
+            } else if self.hold_rem > 0 {
+                if env_db >= threshold_db - 2.0 {
+                    self.hold_rem = self.hold_samples;
+                } else {
+                    self.hold_rem -= 1;
+                }
                 0.0
             } else {
                 -((threshold_db - env_db) * slope).clamp(0.0, -max_atten_db)
@@ -214,7 +228,16 @@ impl SoftExpander {
 pub struct MakeupAgc {
     target_rms_db: f64,
     max_gain_db: f64,
+    pull_fraction: f64,
     gain_db: f64,
+    speech_rms_ema: f64,
+    speech_frames: u32,
+    calibrated: bool,
+    capped_by_headroom: bool,
+    noise_floor_db: f64,
+    noise_initialized: bool,
+    last_applied_gain: f32,
+    downstream_gain: f64,
     sample_rate: f64,
 }
 
@@ -228,18 +251,60 @@ impl MakeupAgc {
     pub fn new(sample_rate: f64) -> Self {
         Self {
             target_rms_db: -18.0,
-            max_gain_db: 4.5,
+            max_gain_db: 6.0,
+            pull_fraction: 0.70,
             gain_db: 0.0,
+            speech_rms_ema: 0.0,
+            speech_frames: 0,
+            calibrated: false,
+            capped_by_headroom: false,
+            noise_floor_db: -74.0,
+            noise_initialized: false,
+            last_applied_gain: 1.0,
+            downstream_gain: 1.0,
             sample_rate: sample_rate.max(1.0),
         }
     }
 
+    pub fn set_downstream_gain(&mut self, gain: f32) {
+        self.downstream_gain = if gain.is_finite() {
+            f64::from(gain).clamp(1.0, 2.0)
+        } else {
+            1.0
+        };
+    }
+
     pub fn reset(&mut self) {
         self.gain_db = 0.0;
+        self.speech_rms_ema = 0.0;
+        self.speech_frames = 0;
+        self.calibrated = false;
+        self.capped_by_headroom = false;
+        self.noise_floor_db = -74.0;
+        self.noise_initialized = false;
+        self.last_applied_gain = 1.0;
     }
 
     pub fn gain_db(&self) -> f32 {
         self.gain_db as f32
+    }
+
+    pub fn is_calibrated(&self) -> bool {
+        self.calibrated
+    }
+
+    pub fn apply_saved_calibration(&mut self, gain_db: f32) {
+        if !gain_db.is_finite() {
+            return;
+        }
+        let clamped = f64::from(gain_db).clamp(0.0, self.max_gain_db);
+        let avg_db = self.target_rms_db - clamped / self.pull_fraction;
+        self.gain_db = clamped;
+        self.speech_rms_ema = db_to_lin(avg_db);
+        self.speech_frames = 350;
+        self.calibrated = true;
+        self.capped_by_headroom = false;
+        self.last_applied_gain = db_to_lin(clamped) as f32;
     }
 
     pub fn process_block(&mut self, samples: &mut [f32], speech_active: bool) {
@@ -247,36 +312,89 @@ impl MakeupAgc {
             return;
         }
         let rms = rms_f64(samples);
-        let peak = samples
-            .iter()
-            .map(|s| if s.is_finite() { f64::from(s.abs()) } else { 0.0 })
-            .fold(0.0_f64, f64::max);
         let db = lin_to_db(rms);
         let dt_ms = samples.len() as f64 * 1000.0 / self.sample_rate;
-        if speech_active && db > -38.0 {
-            let desired = (self.target_rms_db - db).clamp(0.0, self.max_gain_db);
-            let peak_cap = if peak > 1e-4 {
-                lin_to_db(0.89 / peak).clamp(0.0, self.max_gain_db)
+        let dt_sec = dt_ms * 0.001;
+        let downstream = self.downstream_gain;
+        if !speech_active && db > -95.0 {
+            if !self.noise_initialized {
+                self.noise_floor_db = db.clamp(-82.0, -42.0);
+                self.noise_initialized = true;
+            } else if db < self.noise_floor_db {
+                let fall = 1.0 - (-dt_ms / 150.0).exp();
+                self.noise_floor_db += fall * (db.max(-82.0) - self.noise_floor_db);
+            } else if db < self.noise_floor_db + 8.0 && db < -42.0 {
+                let rise = 1.0 - (-dt_ms / 2500.0).exp();
+                self.noise_floor_db += rise * (db - self.noise_floor_db);
+            }
+        }
+        let noise_cap_db = (-52.0 - self.noise_floor_db).clamp(0.0, self.max_gain_db);
+        let headroom_cap_db =
+            (self.max_gain_db - lin_to_db(downstream)).clamp(0.0, self.max_gain_db);
+        let effective_cap_db = noise_cap_db.min(headroom_cap_db);
+        if self.gain_db > effective_cap_db {
+            self.capped_by_headroom = true;
+            let drop_step = (6.0 * dt_sec).min(self.gain_db - effective_cap_db);
+            self.gain_db = (self.gain_db - drop_step).max(0.0);
+        } else if speech_active
+            && db > -40.0
+            && db > self.noise_floor_db + 10.0
+            && (self.speech_frames < 20 || rms >= self.speech_rms_ema * 0.35)
+        {
+            if self.speech_frames == 0 {
+                self.speech_rms_ema = rms;
             } else {
-                self.max_gain_db
-            };
-            let target = desired.min(peak_cap);
-            let tau = if target < self.gain_db { 250.0 } else { 1200.0 };
-            let alpha = 1.0 - (-dt_ms / tau).exp();
-            self.gain_db += alpha * (target - self.gain_db);
-        } else {
-            let alpha = 1.0 - (-dt_ms / 3_000.0).exp();
-            self.gain_db += alpha * (0.0 - self.gain_db);
+                let clamped = rms.clamp(self.speech_rms_ema * 0.5, self.speech_rms_ema * 2.0);
+                let ema_tau = if self.speech_frames < 180 {
+                    600.0
+                } else {
+                    15_000.0
+                };
+                let ema_alpha = 1.0 - (-dt_ms / ema_tau).exp();
+                self.speech_rms_ema += ema_alpha * (clamped - self.speech_rms_ema);
+            }
+            self.speech_frames = self.speech_frames.saturating_add(1);
+            let avg_db = lin_to_db(self.speech_rms_ema);
+            let desired = ((self.target_rms_db - avg_db) * self.pull_fraction)
+                .clamp(0.0, effective_cap_db);
+            let delta = desired - self.gain_db;
+            if !self.calibrated || self.capped_by_headroom {
+                let max_step = 3.0 * dt_sec;
+                self.gain_db = (self.gain_db + delta.clamp(-max_step, max_step))
+                    .clamp(0.0, effective_cap_db);
+                if (self.speech_frames >= 180 && (desired - self.gain_db).abs() <= 0.25)
+                    || self.speech_frames >= 350
+                {
+                    if (desired - self.gain_db).abs() <= 0.25 {
+                        self.capped_by_headroom = false;
+                    }
+                    self.calibrated = true;
+                }
+            } else if delta.abs() > 2.0 {
+                let max_step = 0.35 * dt_sec;
+                self.gain_db = (self.gain_db + delta.clamp(-max_step, max_step))
+                    .clamp(0.0, effective_cap_db);
+            }
         }
-        let max_safe_lin = if peak > 1e-4 {
-            (0.92 / peak).max(1.0)
-        } else {
-            db_to_lin(self.max_gain_db)
-        };
-        let gain = db_to_lin(self.gain_db).min(max_safe_lin) as f32;
-        for sample in samples {
-            *sample *= gain;
+        let target_gain = db_to_lin(self.gain_db) as f32;
+        let start_gain = self.last_applied_gain;
+        let ramp_len = samples.len().min(64);
+        if (target_gain - start_gain).abs() > 1e-4 && ramp_len > 0 {
+            let inv = 1.0 / ramp_len as f32;
+            for (i, sample) in samples.iter_mut().enumerate() {
+                let g = if i < ramp_len {
+                    start_gain + (target_gain - start_gain) * ((i + 1) as f32 * inv)
+                } else {
+                    target_gain
+                };
+                *sample *= g;
+            }
+        } else if (target_gain - 1.0).abs() > 1e-4 {
+            for sample in samples {
+                *sample *= target_gain;
+            }
         }
+        self.last_applied_gain = target_gain;
     }
 }
 

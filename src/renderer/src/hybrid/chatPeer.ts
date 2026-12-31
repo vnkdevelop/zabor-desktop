@@ -16,13 +16,19 @@ export const nativeChatClient = (): ChatClient => {
 
 export function operateNativeChatFile(message: ChatMessage): Promise<void> {
   if (message.ownerId !== useAppStore.getState().currentUser?.id || !message.file) return Promise.reject(new Error('chat-cancelled'));
-  const kind = message.file.savedPath ? 'reveal' : message.file.storedName ? 'save' : 'request';
-  if (kind === 'request' && message.senderId !== message.conversationId) return Promise.reject(new Error('chat-cancelled'));
+  const incomingUncachedImage = message.senderId === message.conversationId
+    && !message.file.savedPath
+    && !message.file.storedName
+    && IMAGE_PATTERN.test(message.file.name)
+    && message.file.size <= AUTO_CACHE_IMAGE_LIMIT
+    && (message.file.transferState === 'missing' || message.file.transferState === 'failed');
+  const kind = message.file.savedPath ? 'reveal' : message.file.storedName ? 'save' : incomingUncachedImage ? 'cache' : 'request';
+  if ((kind === 'request' || kind === 'cache') && message.senderId !== message.conversationId) return Promise.reject(new Error('chat-cancelled'));
   return nativeChatClient().files({ kind, peer: message.conversationId, id: message.id });
 }
 
 const IMAGE_PATTERN = /\.(png|jpe?g|gif|webp|bmp)$/i;
-const AUTO_CACHE_IMAGE_LIMIT = 8 * 1024 * 1024;
+const AUTO_CACHE_IMAGE_LIMIT = 10 * 1024 * 1024;
 const PASTED_IMAGE_LIMIT = 16 * 1024 * 1024;
 
 function pastedImageName(file: File): string {
@@ -67,6 +73,10 @@ export function installNativeChat(account: AccountClient): () => void {
   const connection = account.onConnectionUpdate(connected => {
     if (!account.chatContext()) { client.close(); useChatStore.getState().reset(); }
     else if (!connected) for (const peer of Object.keys(useChatStore.getState().connections)) useChatStore.getState().setConnection(peer, false);
+    else if (account.isSessionReady()) {
+      const selected = useChatStore.getState().selectedFriendId;
+      if (selected && account.chatContext()?.peers.includes(selected)) void client.open(selected).catch(() => undefined);
+    }
   });
   return () => { events(); progress(); connection(); client.dispose(); useChatStore.getState().reset(); if (installed === client) installed = null; };
 }
@@ -85,7 +95,8 @@ export const chatPeer: Pick<typeof OriginalService, keyof typeof OriginalService
   cacheFile: message => {
     if (message.ownerId !== useAppStore.getState().currentUser?.id || !message.file
       || message.senderId !== message.conversationId || message.file.storedName
-      || message.file.transferState !== 'missing' || message.file.size > AUTO_CACHE_IMAGE_LIMIT
+      || (message.file.transferState !== 'missing' && message.file.transferState !== 'failed')
+      || message.file.size > AUTO_CACHE_IMAGE_LIMIT
       || !IMAGE_PATTERN.test(message.file.name)) {
       return Promise.reject(new Error('chat-cancelled'));
     }

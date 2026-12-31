@@ -414,6 +414,7 @@ enum Event {
     Ping {
         milliseconds: Option<u32>,
     },
+    Connected,
     Disconnected,
     SignedOut,
     ForceLogout,
@@ -572,6 +573,7 @@ struct MailboxState {
     queue: VecDeque<QueuedEvent>,
     bytes: usize,
     failed: bool,
+    disconnected: bool,
     sequence: u64,
     voice_sequence: u64,
     presentation: Option<(Vec<(IntentTicket, IntentScope)>, Presentation)>,
@@ -599,6 +601,7 @@ impl Mailbox {
                 queue: VecDeque::new(),
                 bytes: 0,
                 failed: false,
+                disconnected: false,
                 sequence: 0,
                 voice_sequence: 0,
                 presentation: None,
@@ -938,6 +941,9 @@ impl Mailbox {
                     }
                 }
                 if let Some(existing) = voice.users.iter_mut().find(|existing| existing.id == user.id) {
+                    if user.avatar_base64.is_none() && user.avatar_hash == existing.avatar_hash {
+                        user.avatar_base64 = existing.avatar_base64.clone();
+                    }
                     if *existing == user {
                         return false;
                     }
@@ -1015,7 +1021,10 @@ impl Mailbox {
                 let mut next = existing.clone();
                 next.username = updated.username;
                 next.display_name = updated.display_name;
-                next.avatar_base64 = updated.avatar_base64;
+                if updated.avatar_base64.is_some() || updated.avatar_hash != existing.avatar_hash {
+                    next.avatar_base64 = updated.avatar_base64;
+                }
+                next.avatar_hash = updated.avatar_hash;
                 next.avatar_color = updated.avatar_color;
                 next.about_me = updated.about_me;
                 next.show_last_online = updated.show_last_online;
@@ -1268,9 +1277,12 @@ impl Mailbox {
             Event::Voice { state: data }
         } else {
             match event {
-                UiEvent::SignedIn(data) => Event::Snapshot {
-                    data: Box::new(Presentation::from(data.as_ref())),
-                },
+                UiEvent::SignedIn(data) => {
+                    state.disconnected = false;
+                    Event::Snapshot {
+                        data: Box::new(Presentation::from(data.as_ref())),
+                    }
+                }
                 UiEvent::Data(data) => {
                     let fresh = Presentation::from(data.as_ref());
                     let data = if let Some((_, previous)) = state
@@ -1317,9 +1329,20 @@ impl Mailbox {
                         data: Box::new(data),
                     }
                 }
-                UiEvent::Disconnected => Event::Disconnected,
+                UiEvent::Connected => {
+                    if !state.disconnected {
+                        return;
+                    }
+                    state.disconnected = false;
+                    Event::Connected
+                }
+                UiEvent::Disconnected => {
+                    state.disconnected = true;
+                    Event::Disconnected
+                }
                 UiEvent::Ping(milliseconds) => Event::Ping { milliseconds },
                 UiEvent::SignedOut => {
+                    state.disconnected = false;
                     state.presentation = None;
                     state.voice = None;
                     state.peers.clear();
@@ -1458,6 +1481,11 @@ impl Mailbox {
                         return;
                     }
                     Event::Chat { data }
+                }
+                UiEvent::StreamSourcesChanged => {
+                    drop(state);
+                    self.changed.notify_one();
+                    return;
                 }
                 _ => return,
             }
@@ -3729,6 +3757,7 @@ mod tests {
                 source_available: true,
                 transfer_state: "available".into(),
                 progress: 1.0,
+                cache_cleared: false,
             }),
         });
         session
@@ -4340,6 +4369,7 @@ mod tests {
                 source_available: false,
                 transfer_state: state.into(),
                 progress: if state == "transferring" { 0.25 } else { 0.0 },
+                cache_cleared: false,
             }),
         });
         Box::new(view)

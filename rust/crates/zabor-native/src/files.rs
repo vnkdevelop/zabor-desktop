@@ -799,7 +799,7 @@ pub(crate) async fn send_file_controlled(
 
 #[cfg(feature = "native-media")]
 async fn send_file_inner(
-    mut input: tokio::fs::File,
+    input: tokio::fs::File,
     channel: libwebrtc::data_channel::DataChannel,
     file: FileTransfer,
     stop: tokio_util::sync::CancellationToken,
@@ -807,28 +807,12 @@ async fn send_file_inner(
     max_message_size: Option<usize>,
 ) -> Result<(), FileError> {
     use libwebrtc::data_channel::DataChannelState;
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let mut hash = Sha256::new();
-    let mut verify = vec![0_u8; 1024 * 1024];
-    let mut verified = 0_u64;
-    loop {
-        if stop.is_cancelled() || channel.state() != DataChannelState::Open {
-            return Err(FileError);
-        }
-        let count = tokio::select! { _ = stop.cancelled() => return Err(FileError), count = input.read(&mut verify) => count.map_err(|_| FileError)? };
-        if count == 0 {
-            break;
-        }
-        verified = verified
-            .checked_add(count as u64)
-            .filter(|size| *size <= file.size)
-            .ok_or(FileError)?;
-        hash.update(&verify[..count]);
-    }
-    if verified != file.size || format!("{:x}", hash.finalize()) != file.sha256 {
+    use tokio::io::{AsyncReadExt, BufReader};
+    if stop.is_cancelled() || channel.state() != DataChannelState::Open {
         return Err(FileError);
     }
-    input.rewind().await.map_err(|_| FileError)?;
+    let mut reader = BufReader::with_capacity(2 * 1024 * 1024, input);
+    let mut hash = Sha256::new();
     let transfer = random_id()?;
     let mut header = ChunkHeader {
         version: 1,
@@ -852,7 +836,7 @@ async fn send_file_inner(
         if stop.is_cancelled() || channel.state() != DataChannelState::Open {
             return Err(FileError);
         }
-        let count = tokio::select! { _ = stop.cancelled() => return Err(FileError), count = input.read(&mut buffer[..chunk_limit]) => count.map_err(|_| FileError)? };
+        let count = tokio::select! { _ = stop.cancelled() => return Err(FileError), count = reader.read(&mut buffer[..chunk_limit]) => count.map_err(|_| FileError)? };
         if count == 0 {
             break;
         }
@@ -862,11 +846,12 @@ async fn send_file_inner(
         {
             return Err(FileError);
         }
+        hash.update(&buffer[..count]);
         header.offset = Some(offset);
         send_file_frame(&channel, &header, &buffer[..count], &stop, &permit, &mut pending).await?;
         offset += count as u64;
     }
-    if offset != file.size {
+    if offset != file.size || format!("{:x}", hash.finalize()) != file.sha256 {
         return Err(FileError);
     }
     header.kind = "file-complete".into();
@@ -887,6 +872,15 @@ async fn send_file_frame(
     permit: &flow::Permit,
     pending: &mut Vec<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<(), FileError> {
+    while let Some(front) = pending.first_mut() {
+        match front.try_recv() {
+            Ok(()) => {
+                pending.remove(0);
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return Err(FileError),
+        }
+    }
     while pending.len() >= flow::MAX_INFLIGHT {
         let receipt = pending.remove(0);
         permit.wait(receipt, stop).await?;
@@ -993,7 +987,7 @@ async fn send_chunk(
     let max_buf = if ULL_FILE_PACING.load(std::sync::atomic::Ordering::Acquire) {
         2048
     } else {
-        1024 * 1024
+        4 * 1024 * 1024
     };
     while channel.buffered_amount() > max_buf {
         if channel.state() != libwebrtc::data_channel::DataChannelState::Open
@@ -1001,7 +995,7 @@ async fn send_chunk(
         {
             return Err(FileError);
         }
-        tokio::select! { _ = stop.cancelled() => return Err(FileError), _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {} }
+        tokio::select! { _ = stop.cancelled() => return Err(FileError), _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {} }
     }
     if stop.is_cancelled() {
         return Err(FileError);

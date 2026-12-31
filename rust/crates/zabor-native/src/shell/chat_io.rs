@@ -390,6 +390,7 @@ impl ChatIo {
         mut resources: super::file_io::OwnedFiles,
         action: super::account::ChatAction,
         owner: String,
+        peer_online: bool,
         authority: impl FnOnce() -> bool + Send + 'static,
     ) -> impl Future<Output = Result<ChatCompletion, ChatError>> + Send + 'static {
         let receiver = self.dispatch(move || {
@@ -400,7 +401,7 @@ impl ChatIo {
                     .ok_or(super::account::Error::ChatUnavailable)
                     .and_then(|engine| {
                         action
-                            .execute(engine, &owner, super::now_ms())
+                            .execute_with_presence(engine, &owner, super::now_ms(), peer_online)
                             .map_err(Into::into)
                     })
             } else {

@@ -47,15 +47,18 @@ impl ChatError {
 }
 
 pub fn decode_legacy_v1_packet(serialized: &str) -> Result<Value, ChatError> {
+    static LEGACY_PACKET_LOGGED: AtomicBool = AtomicBool::new(false);
     let packet: Value = serde_json::from_str(serialized).map_err(|_| ChatError::Packet)?;
     if packet["version"] != 1 {
         return Err(ChatError::ProtocolIncompatible);
     }
-    crate::flight_recorder::global().record(
-        crate::flight_recorder::DiagnosticEventKind::Chat,
-        "legacy_v1_packet",
-        "decoded",
-    );
+    if !LEGACY_PACKET_LOGGED.swap(true, Ordering::Relaxed) {
+        crate::flight_recorder::global().record(
+            crate::flight_recorder::DiagnosticEventKind::Chat,
+            "legacy_v1_packet",
+            "decoded",
+        );
+    }
     Ok(packet)
 }
 
@@ -306,6 +309,7 @@ pub struct ChatEngine {
     friends: BTreeSet<String>,
     keys: BTreeMap<String, Zeroizing<[u8; 32]>>,
     key_changes: BTreeMap<String, (String, String, String)>,
+    read_sent: BTreeMap<String, i64>,
     files: Option<FileBroker>,
     file_requests: Vec<(String, String)>,
     file_cancels: Vec<(String, String)>,
@@ -331,6 +335,7 @@ impl ChatEngine {
             friends: BTreeSet::new(),
             keys: BTreeMap::new(),
             key_changes: BTreeMap::new(),
+            read_sent: BTreeMap::new(),
             files: None,
             file_requests: Vec::new(),
             file_cancels: Vec::new(),
@@ -414,6 +419,26 @@ impl ChatEngine {
         self.key_changes.contains_key(peer)
     }
 
+    pub fn ensure_peer_key_from_store(&mut self, peer: &str) -> bool {
+        if self.keys.contains_key(peer) {
+            return true;
+        }
+        if !self.is_friend(peer) || self.key_changed(peer) {
+            return false;
+        }
+        let Ok(Some(jwk)) = self.store.trusted_public_key(&self.owner, peer) else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&jwk) else {
+            return false;
+        };
+        let Ok(key) = self.identity.derive(&value) else {
+            return false;
+        };
+        self.keys.insert(peer.into(), key);
+        true
+    }
+
     pub fn confirm_key_change(&mut self, peer: &str) -> Result<(), ChatError> {
         let Some((_, pending, public_jwk)) = self.key_changes.remove(peer) else {
             return Ok(());
@@ -422,6 +447,7 @@ impl ChatEngine {
             .replace_peer_bundle(&self.owner, peer, &pending, &public_jwk)
             .map_err(|_| ChatError::Storage)?;
         self.keys.remove(peer);
+        let _ = self.ensure_peer_key_from_store(peer);
         Ok(())
     }
 
@@ -447,6 +473,16 @@ impl ChatEngine {
         packet: Value,
         now: i64,
     ) -> Result<(), ChatError> {
+        self.apply_offline_packet_with_replies(peer, packet, now)
+            .map(|_| ())
+    }
+
+    pub fn apply_offline_packet_with_replies(
+        &mut self,
+        peer: &str,
+        packet: Value,
+        now: i64,
+    ) -> Result<Vec<OutboundPacket>, ChatError> {
         self.ensure_friend(peer)?;
         if !self.message_epoch_allowed(&packet) {
             return Err(ChatError::EpochMismatch);
@@ -463,8 +499,8 @@ impl ChatEngine {
             Some(_) => {}
             None => return Err(ChatError::Packet),
         }
-        let _ = self.control(peer, packet, now)?;
-        Ok(())
+        let _ = self.ensure_peer_key_from_store(peer);
+        self.control(peer, packet, now)
     }
 
     pub fn message_epoch_allowed(&self, raw: &Value) -> bool {
@@ -491,6 +527,11 @@ impl ChatEngine {
     ) -> FriendRevocations {
         self.friends = friends.into_iter().collect();
         self.keys.retain(|peer, _| self.friends.contains(peer));
+        self.read_sent.retain(|peer, _| self.friends.contains(peer));
+        let friend_ids: Vec<String> = self.friends.iter().cloned().collect();
+        for peer in friend_ids {
+            let _ = self.ensure_peer_key_from_store(&peer);
+        }
         self.download_operations.retain(|original| {
             let Some(original) = original.upgrade() else {
                 return false;
@@ -665,6 +706,9 @@ impl ChatEngine {
         now: i64,
     ) -> Result<Vec<OutboundPacket>, ChatError> {
         self.ensure_friend(peer)?;
+        if self.key_changed(peer) {
+            return Err(ChatError::Identity);
+        }
         let id = crate::files::random_id().map_err(|_| ChatError::Storage)?;
         let sequence = self
             .messages(peer, now)?
@@ -675,7 +719,7 @@ impl ChatEngine {
             .checked_add(1)
             .filter(|sequence| *sequence <= 9_007_199_254_740_991)
             .ok_or(ChatError::Packet)?;
-        let message = ChatMessage {
+        let mut message = ChatMessage {
             id,
             owner_id: self.owner.clone(),
             conversation_id: peer.into(),
@@ -691,10 +735,12 @@ impl ChatEngine {
             ),
         };
         let packet = if self.keys.contains_key(peer) {
-            self.secure(
+            let packet = self.secure(
                 peer,
                 json!({"type":"message","message":wire_message(&message)}),
-            )?
+            )?;
+            message.delivery = "sent".into();
+            packet
         } else {
             self.key_packet(peer, false)?
         };
@@ -706,6 +752,56 @@ impl ChatEngine {
             return Err(ChatError::Storage);
         }
         Ok(vec![packet])
+    }
+
+    pub fn send_file_for_delivery(
+        &mut self,
+        peer: &str,
+        file: FileInfo,
+        now: i64,
+        peer_online: bool,
+    ) -> Result<Vec<OutboundPacket>, ChatError> {
+        self.ensure_friend(peer)?;
+        if self.key_changed(peer) {
+            return Err(ChatError::Identity);
+        }
+        let _ = self.ensure_peer_key_from_store(peer);
+        if !peer_online {
+            let id = crate::files::random_id().map_err(|_| ChatError::Storage)?;
+            let sequence = self
+                .messages(peer, now)?
+                .iter()
+                .map(|message| message.sequence)
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .filter(|sequence| *sequence <= 9_007_199_254_740_991)
+                .ok_or(ChatError::Packet)?;
+            let message = ChatMessage {
+                id,
+                owner_id: self.owner.clone(),
+                conversation_id: peer.into(),
+                sender_id: self.owner.clone(),
+                target_id: peer.into(),
+                kind: "file".into(),
+                text: String::new(),
+                created_at: now,
+                sequence,
+                delivery: "pending".into(),
+                file: Some(
+                    json!({"name":file.name,"size":file.size,"sha256":file.sha256,"storedName":file.stored_name,"savedPath":null,"sourceAvailable":true,"transferState":"available","progress":0}),
+                ),
+            };
+            if !self
+                .store
+                .save(&message, now)
+                .map_err(|_| ChatError::Storage)?
+            {
+                return Err(ChatError::Storage);
+            }
+            return Ok(Vec::new());
+        }
+        self.send_file(peer, file, now)
     }
 
     pub fn request_file(
@@ -753,6 +849,7 @@ impl ChatEngine {
             metadata["storedName"] = Value::Null;
             metadata["sourceAvailable"] = json!(false);
         }
+        let _ = self.ensure_peer_key_from_store(peer);
         #[cfg(feature = "native-media")]
         let packet = self.secure(peer, json!({"type":"file-request","messageId":id,"receiveCredit":1}))?;
         #[cfg(not(feature = "native-media"))]
@@ -795,6 +892,18 @@ impl ChatEngine {
 
     pub fn take_file_requests(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.file_requests)
+    }
+
+    pub fn has_file_requests(&self) -> bool {
+        !self.file_requests.is_empty()
+    }
+
+    pub fn file_request_peers(&self) -> Vec<String> {
+        let mut peers = BTreeSet::new();
+        for (peer, _) in &self.file_requests {
+            peers.insert(peer.clone());
+        }
+        peers.into_iter().collect()
     }
 
     pub fn file_progress(&self, peer: &str, id: &str) -> Option<FileProgressReceipt> {
@@ -917,6 +1026,13 @@ impl ChatEngine {
             .map_err(|_| ChatError::Storage)
     }
 
+    pub fn restore_peer_files_available(&self, peer: &str) -> Result<usize, ChatError> {
+        self.ensure_friend(peer)?;
+        self.store
+            .restore_peer_files_available(&self.owner, peer)
+            .map_err(|_| ChatError::Storage)
+    }
+
     pub fn fail_downloads(&mut self, peer: Option<&str>, now: i64) -> Vec<OutboundPacket> {
         let pending: Vec<_> = self
             .downloads
@@ -941,6 +1057,67 @@ impl ChatEngine {
         self.downloads.contains_key(&(peer.into(), id.into()))
     }
 
+    pub fn active_downloads_count(&self) -> usize {
+        self.downloads.len()
+    }
+
+    pub fn pending_auto_cache_images(
+        &self,
+        peer: &str,
+        now: i64,
+        max_bytes: u64,
+    ) -> Result<Vec<String>, ChatError> {
+        self.ensure_friend(peer)?;
+        if self.key_changed(peer) || !self.peer_ready(peer) {
+            return Ok(Vec::new());
+        }
+        let messages = self.messages_bounded(peer, now, 128)?;
+        let mut ids = Vec::new();
+        for message in messages.into_iter().rev() {
+            if message.sender_id != peer || message.kind != "file" {
+                continue;
+            }
+            if self.is_downloading(peer, &message.id) {
+                continue;
+            }
+            let Some(file) = message.file.as_ref() else {
+                continue;
+            };
+            if !file["storedName"].is_null() {
+                continue;
+            }
+            if file["transferState"].as_str() != Some("missing") {
+                continue;
+            }
+            if file["cacheCleared"].as_bool() == Some(true) {
+                continue;
+            }
+            let Some(size) = file["size"].as_u64() else {
+                continue;
+            };
+            if size == 0 || size > max_bytes {
+                continue;
+            }
+            let Some(name) = file["name"].as_str() else {
+                continue;
+            };
+            let is_image = matches!(
+                name.rsplit_once('.')
+                    .map(|(_, ext)| ext.to_ascii_lowercase())
+                    .as_deref(),
+                Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+            );
+            if !is_image {
+                continue;
+            }
+            ids.push(message.id);
+            if ids.len() >= 2 {
+                break;
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn clear_file(
         &mut self,
         peer: &str,
@@ -948,15 +1125,36 @@ impl ChatEngine {
         now: i64,
     ) -> Result<Vec<OutboundPacket>, ChatError> {
         self.ensure_friend(peer)?;
-        self.finish_download(peer, id, "deleted", now)?;
-        if self.file_cancels.len() < 8 {
-            self.file_cancels.push((peer.into(), id.into()));
-        }
         let message = self
             .store
             .message(&self.owner, peer, id, now)
             .map_err(|_| ChatError::Storage)?
             .ok_or(ChatError::Packet)?;
+        if message.sender_id == peer {
+            self.finish_download(peer, id, "missing", now)?;
+            if self.file_cancels.len() < 8 {
+                self.file_cancels.push((peer.into(), id.into()));
+            }
+            let mut file = message.file.ok_or(ChatError::Packet)?;
+            if let Some(name) = file["storedName"].as_str() {
+                self.file_broker()?
+                    .delete(name)
+                    .map_err(|_| ChatError::Storage)?;
+            }
+            file["storedName"] = Value::Null;
+            file["sourceAvailable"] = json!(false);
+            file["progress"] = json!(0);
+            file["transferState"] = json!("missing");
+            file["cacheCleared"] = json!(true);
+            self.store
+                .set_file(&self.owner, peer, id, &file, now)
+                .map_err(|_| ChatError::Storage)?;
+            return Ok(Vec::new());
+        }
+        self.finish_download(peer, id, "deleted", now)?;
+        if self.file_cancels.len() < 8 {
+            self.file_cancels.push((peer.into(), id.into()));
+        }
         let mut file = message.file.ok_or(ChatError::Packet)?;
         self.store
             .store_file_deletion(&self.owner, peer, id, false, now)
@@ -1029,6 +1227,10 @@ impl ChatEngine {
 
     pub fn unavailable(&self, peer: &str, id: &str) -> Result<OutboundPacket, ChatError> {
         self.secure(peer, json!({"type":"file-unavailable","messageId":id}))
+    }
+
+    pub fn transport_unavailable(&self, peer: &str, id: &str) -> Result<OutboundPacket, ChatError> {
+        self.secure(peer, json!({"type":"file-unavailable","messageId":id,"reason":"transport-unavailable"}))
     }
 
     #[cfg(feature = "native-media")]
@@ -1509,6 +1711,9 @@ impl ChatEngine {
                         .map_err(|_| ChatError::Storage)?
                     };
                     let mut completed = metadata.clone();
+                    if let Some(map) = completed.as_object_mut() {
+                        map.remove("cacheCleared");
+                    }
                     completed["storedName"] = json!(name);
                     completed["transferState"] = json!("available");
                     completed["sourceAvailable"] = json!(true);
@@ -1801,7 +2006,91 @@ impl ChatEngine {
         self.is_friend(peer) && self.keys.contains_key(peer)
     }
 
-    pub fn mark_read(&self, peer: &str, now: i64) -> Result<Vec<OutboundPacket>, ChatError> {
+    pub fn send_text_for_delivery(
+        &mut self,
+        peer: &str,
+        text: &str,
+        now: i64,
+        peer_online: bool,
+    ) -> Result<Vec<OutboundPacket>, ChatError> {
+        self.ensure_friend(peer)?;
+        if self.key_changed(peer) {
+            return Err(ChatError::Identity);
+        }
+        let _ = self.ensure_peer_key_from_store(peer);
+        if !peer_online {
+            if text.trim().is_empty() || text.encode_utf16().count() > 4000 {
+                return Err(ChatError::Packet);
+            }
+            let mut id = [0_u8; 16];
+            getrandom::fill(&mut id).map_err(|_| ChatError::Packet)?;
+            let id = id
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let sequence = self
+                .messages(peer, now)?
+                .iter()
+                .map(|message| message.sequence)
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .filter(|value| *value <= 9_007_199_254_740_991)
+                .ok_or(ChatError::Packet)?;
+            let message = ChatMessage {
+                id,
+                owner_id: self.owner.clone(),
+                conversation_id: peer.into(),
+                sender_id: self.owner.clone(),
+                target_id: peer.into(),
+                kind: "text".into(),
+                text: text.trim().into(),
+                created_at: now,
+                sequence,
+                delivery: "pending".into(),
+                file: None,
+            };
+            self.store
+                .save(&message, now)
+                .map_err(|_| ChatError::Storage)?;
+            return Ok(Vec::new());
+        }
+        self.send_text(peer, text, now)
+    }
+
+    pub fn latest_read_sequence(&self, peer: &str, now: i64) -> Result<i64, ChatError> {
+        let messages = self.messages(peer, now)?;
+        Ok(messages
+            .into_iter()
+            .filter(|message| message.sender_id == peer && message.delivery == "read")
+            .map(|message| message.sequence)
+            .max()
+            .unwrap_or(0))
+    }
+
+    pub fn pending_offline_read_sequence(&self, peer: &str, now: i64) -> Result<Option<i64>, ChatError> {
+        let sequence = self.latest_read_sequence(peer, now)?;
+        if sequence > 0 && self.read_sent.get(peer).copied().unwrap_or(0) < sequence {
+            Ok(Some(sequence))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn mark_read_sent(&mut self, peer: &str, sequence: i64) {
+        if sequence > 0 {
+            let entry = self.read_sent.entry(peer.into()).or_insert(0);
+            if sequence > *entry {
+                *entry = sequence;
+            }
+        }
+    }
+
+    pub fn clear_read_sent(&mut self, peer: &str) {
+        self.read_sent.remove(peer);
+    }
+
+    pub fn mark_read(&mut self, peer: &str, now: i64) -> Result<Vec<OutboundPacket>, ChatError> {
         let messages = self.messages(peer, now)?;
         let mut sequence = 0;
         let mut changed = false;
@@ -1817,9 +2106,18 @@ impl ChatEngine {
                     .map_err(|_| ChatError::Storage)?;
             }
         }
-        if !changed || sequence == 0 || !self.keys.contains_key(peer) {
+        if sequence == 0 {
             return Ok(Vec::new());
         }
+        let already_sent = self.read_sent.get(peer).copied().unwrap_or(0) >= sequence;
+        if !changed && already_sent {
+            return Ok(Vec::new());
+        }
+        let _ = self.ensure_peer_key_from_store(peer);
+        if !self.keys.contains_key(peer) {
+            return Ok(Vec::new());
+        }
+        self.mark_read_sent(peer, sequence);
         Ok(vec![self.secure(
             peer,
             json!({"type":"read-through","sequence":sequence}),
@@ -2245,32 +2543,97 @@ impl ChatEngine {
                 }
             }
             "sync-request" => {
+                let own_seqs: BTreeSet<i64> = messages
+                    .iter()
+                    .filter(|message| message.sender_id == self.owner)
+                    .map(|message| message.sequence)
+                    .collect();
                 let mut sequence = 0;
                 let mut acknowledged = 0;
+                let mut read_through = 0;
                 let mut missing = Vec::new();
+                let mut peer_ids = Vec::new();
                 for message in messages.iter().filter(|message| message.sender_id == peer) {
-                    if message.sequence == acknowledged + 1 {
-                        acknowledged = message.sequence;
+                    peer_ids.push(message.id.as_str());
+                    if message.delivery == "read" {
+                        read_through = read_through.max(message.sequence);
                     }
-                    if message.sequence > sequence + 1 {
-                        missing.push([sequence + 1, message.sequence - 1]);
+                    let mut gap_start = sequence + 1;
+                    while gap_start < message.sequence && own_seqs.contains(&gap_start) {
+                        gap_start += 1;
+                    }
+                    if message.sequence == gap_start {
+                        acknowledged = message.sequence;
+                    } else if gap_start < message.sequence {
+                        let mut gap_end = message.sequence - 1;
+                        while gap_end > gap_start && own_seqs.contains(&gap_end) {
+                            gap_end -= 1;
+                        }
+                        if gap_start <= gap_end {
+                            missing.push([gap_start, gap_end]);
+                        }
                     }
                     sequence = sequence.max(message.sequence);
                 }
+                let (peer_count, peer_digest) = message_set_digest(&mut peer_ids);
                 let missing = &missing[missing.len().saturating_sub(64)..];
-                output.push(self.secure(
-                    peer,
-                    json!({"type":"sync-state","sequence":sequence,"missing":missing}),
-                )?);
+                let mut state_payload = json!({
+                    "type":"sync-state",
+                    "sequence":sequence,
+                    "missing":missing,
+                    "peerCount":peer_count,
+                    "peerDigest":peer_digest
+                });
+                if peer_ids.len() <= 128 {
+                    state_payload["peerIds"] = json!(peer_ids);
+                }
+                output.push(self.secure(peer, state_payload)?);
                 if acknowledged > 0 {
                     output.push(
                         self.secure(peer, json!({"type":"ack-through","sequence":acknowledged}))?,
+                    );
+                }
+                if read_through > 0 {
+                    self.mark_read_sent(peer, read_through);
+                    output.push(
+                        self.secure(peer, json!({"type":"read-through","sequence":read_through}))?,
                     );
                 }
             }
             "sync-state" => {
                 let sequence = packet["sequence"].as_i64().unwrap_or(0);
                 let ranges = packet["missing"].as_array();
+                let peer_mismatch = match (
+                    packet["peerCount"].as_u64(),
+                    packet["peerDigest"].as_str(),
+                ) {
+                    (Some(peer_count), Some(peer_digest)) => {
+                        let mut own_ids: Vec<&str> = messages
+                            .iter()
+                            .filter(|message| {
+                                message.sender_id == self.owner && message.sequence <= sequence
+                            })
+                            .map(|message| message.id.as_str())
+                            .collect();
+                        let (own_count, own_digest) = message_set_digest(&mut own_ids);
+                        own_count != peer_count || own_digest != peer_digest
+                    }
+                    _ => false,
+                };
+                let seen_peer_ids: Option<BTreeSet<&str>> = packet["peerIds"]
+                    .as_array()
+                    .filter(|list| list.len() <= 128)
+                    .filter(|list| {
+                        packet["peerCount"]
+                            .as_u64()
+                            .is_some_and(|count| count == list.len() as u64)
+                    })
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|value| value.as_str())
+                            .filter(|id| !id.is_empty() && id.len() <= 128)
+                            .collect()
+                    });
                 let mut resend = Vec::new();
                 for message in messages
                     .iter()
@@ -2284,9 +2647,18 @@ impl ChatEngine {
                                 && range[1].as_i64().is_some_and(|end| message.sequence <= end)
                         })
                     });
-                    if message.sequence > sequence || missing {
+                    let missing_by_ids = seen_peer_ids
+                        .as_ref()
+                        .is_some_and(|seen| message.sequence <= sequence && !seen.contains(message.id.as_str()));
+                    let fallback_mismatch = seen_peer_ids.is_none()
+                        && peer_mismatch
+                        && message.sequence <= sequence
+                        && message.delivery != "read";
+                    if message.sequence > sequence || missing || missing_by_ids || fallback_mismatch {
                         resend.push(wire_message(message));
-                    } else if !["delivered", "read"].contains(&message.delivery.as_str()) {
+                    } else if !["delivered", "read"].contains(&message.delivery.as_str())
+                        && (seen_peer_ids.is_some() || !peer_mismatch)
+                    {
                         self.store
                             .set_delivery(&self.owner, peer, &message.id, "delivered", now)
                             .map_err(|_| ChatError::Storage)?;
@@ -2375,6 +2747,12 @@ impl ChatEngine {
                     if let Some(download) = self.downloads.get_mut(&(peer.into(), id.into())) {
                         download.metadata["failureReason"] = json!("file-protocol-incompatible");
                     }
+                    self.finish_download(peer, id, "failed", now)?;
+                    if self.file_cancels.len() < 8 { self.file_cancels.push((peer.into(), id.into())); }
+                    return Ok(output);
+                }
+                if packet["type"] == "file-unavailable" && packet["reason"] == "transport-unavailable" {
+                    let id = packet["messageId"].as_str().filter(|id| !id.is_empty() && id.len() <= 128).ok_or(ChatError::Packet)?;
                     self.finish_download(peer, id, "failed", now)?;
                     if self.file_cancels.len() < 8 { self.file_cancels.push((peer.into(), id.into())); }
                     return Ok(output);
@@ -2469,6 +2847,22 @@ impl Drop for ChatEngine {
     fn drop(&mut self) {
         self.lifetime.cancel();
     }
+}
+
+fn message_set_digest(ids: &mut [&str]) -> (u64, String) {
+    use sha2::{Digest, Sha256};
+    ids.sort_unstable();
+    let mut hasher = Sha256::new();
+    for id in ids.iter() {
+        hasher.update(id.as_bytes());
+        hasher.update([0]);
+    }
+    let hex = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    (ids.len() as u64, hex)
 }
 
 fn wire_message(message: &ChatMessage) -> Value {
@@ -3519,5 +3913,322 @@ mod tests {
         }
         assert!(alice.messages("bob", now).unwrap().is_empty());
         assert!(bob.messages("alice", now).unwrap().is_empty());
+    }
+
+    #[test]
+    fn incoming_clear_file_only_clears_local_cache_and_disables_auto_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let mut alice = ChatEngine::new(
+            "alice".into(),
+            ChatIdentity::generate(),
+            ChatStore::open(&root.path().join("alice.sqlite")).unwrap(),
+        );
+        let mut bob = ChatEngine::new(
+            "bob".into(),
+            ChatIdentity::generate(),
+            ChatStore::open(&root.path().join("bob.sqlite")).unwrap(),
+        );
+        alice.set_friends(["bob".into()]);
+        bob.set_friends(["alice".into()]);
+        alice.set_file_root(&root.path().join("alice-cache")).unwrap();
+        bob.set_file_root(&root.path().join("bob-cache")).unwrap();
+        let now = EPOCH_TEST_MS * 3;
+        let open = alice.open("bob").unwrap();
+        for reply in bob.receive("alice", &open.payload, now).unwrap() {
+            let _ = alice.receive("bob", &reply.payload, now).unwrap();
+        }
+        let source = root.path().join("photo.png");
+        std::fs::write(&source, b"image-bytes").unwrap();
+        let staged = alice
+            .file_broker()
+            .unwrap()
+            .stage_cancellable(&source, &CancellationToken::new())
+            .unwrap();
+        let packets = alice.send_file("bob", staged.info().clone(), now).unwrap();
+        staged.commit();
+        for packet in packets {
+            let _ = bob.receive("alice", &packet.payload, now).unwrap();
+        }
+        let id = bob.messages("alice", now).unwrap()[0].id.clone();
+        assert_eq!(
+            bob.pending_auto_cache_images("alice", now, 10 * 1024 * 1024)
+                .unwrap(),
+            vec![id.clone()]
+        );
+        let outgoing_packets = bob.clear_file("alice", &id, now).unwrap();
+        assert!(outgoing_packets.is_empty());
+        let bob_file = bob.messages("alice", now).unwrap().remove(0).file.unwrap();
+        assert_eq!(bob_file["transferState"], "missing");
+        assert!(bob_file["storedName"].is_null());
+        assert!(bob_file["savedPath"].is_null());
+        assert_eq!(bob_file["cacheCleared"], true);
+        let saved_target = root.path().join("kept-copy.png");
+        std::fs::write(&saved_target, b"image-bytes").unwrap();
+        let mut with_saved = bob.messages("alice", now).unwrap().remove(0).file.unwrap();
+        with_saved["savedPath"] = json!(saved_target.to_string_lossy());
+        with_saved["storedName"] = Value::Null;
+        bob.store.set_file("bob", "alice", &id, &with_saved, now).unwrap();
+        assert!(bob.clear_file("alice", &id, now).unwrap().is_empty());
+        assert_eq!(
+            bob.saved_path("alice", &id, now).unwrap(),
+            Some(saved_target)
+        );
+        assert!(bob
+            .pending_auto_cache_images("alice", now, 10 * 1024 * 1024)
+            .unwrap()
+            .is_empty());
+        let alice_file = alice.messages("bob", now).unwrap().remove(0).file.unwrap();
+        assert_eq!(alice_file["transferState"], "available");
+        assert!(alice.outgoing_file("bob", &id, now).is_ok());
+        assert!(alice.pending_deletions("bob", now).unwrap().is_empty());
+        assert!(bob.pending_deletions("alice", now).unwrap().is_empty());
+    }
+
+    #[test]
+    fn send_file_marks_sent_and_rejects_key_change() {
+        let root = tempfile::tempdir().unwrap();
+        let mut alice = ChatEngine::new(
+            "alice".into(),
+            ChatIdentity::generate(),
+            ChatStore::open(&root.path().join("alice.sqlite")).unwrap(),
+        );
+        let mut bob = ChatEngine::new(
+            "bob".into(),
+            ChatIdentity::generate(),
+            ChatStore::open(&root.path().join("bob.sqlite")).unwrap(),
+        );
+        alice.set_friends(["bob".into()]);
+        bob.set_friends(["alice".into()]);
+        alice.set_file_root(&root.path().join("alice-cache")).unwrap();
+        let now = EPOCH_TEST_MS * 3;
+        let open = alice.open("bob").unwrap();
+        for reply in bob.receive("alice", &open.payload, now).unwrap() {
+            let _ = alice.receive("bob", &reply.payload, now).unwrap();
+        }
+        let source = root.path().join("pic.png");
+        std::fs::write(&source, b"12345").unwrap();
+        let staged = alice
+            .file_broker()
+            .unwrap()
+            .stage_cancellable(&source, &CancellationToken::new())
+            .unwrap();
+        let packets = alice.send_file("bob", staged.info().clone(), now).unwrap();
+        staged.commit();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(alice.messages("bob", now).unwrap()[0].delivery, "sent");
+        alice.mark_key_changed("bob", "old".into(), "new".into(), "{}".into());
+        let source2 = root.path().join("pic2.png");
+        std::fs::write(&source2, b"67890").unwrap();
+        let staged2 = alice
+            .file_broker()
+            .unwrap()
+            .stage_cancellable(&source2, &CancellationToken::new())
+            .unwrap();
+        assert!(matches!(
+            alice.send_file("bob", staged2.info().clone(), now + 1),
+            Err(ChatError::Identity)
+        ));
+    }
+
+    #[test]
+    fn mark_read_retries_after_key_ready_and_sync_request_emits_read_through() {
+        let root = tempfile::tempdir().unwrap();
+        let mut alice = ChatEngine::new(
+            "alice".into(),
+            ChatIdentity::generate(),
+            ChatStore::open(&root.path().join("alice.sqlite")).unwrap(),
+        );
+        let mut bob = ChatEngine::new(
+            "bob".into(),
+            ChatIdentity::generate(),
+            ChatStore::open(&root.path().join("bob.sqlite")).unwrap(),
+        );
+        alice.set_friends(["bob".into()]);
+        bob.set_friends(["alice".into()]);
+        let now = EPOCH_TEST_MS * 3;
+        let msg = ChatMessage {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            owner_id: "bob".into(),
+            conversation_id: "alice".into(),
+            sender_id: "alice".into(),
+            target_id: "bob".into(),
+            kind: "text".into(),
+            text: "hi".into(),
+            created_at: now,
+            sequence: 1,
+            delivery: "delivered".into(),
+            file: None,
+        };
+        bob.store.save(&msg, now).unwrap();
+        assert!(bob.mark_read("alice", now).unwrap().is_empty());
+        assert_eq!(bob.pending_offline_read_sequence("alice", now).unwrap(), Some(1));
+        let open = alice.open("bob").unwrap();
+        for reply in bob.receive("alice", &open.payload, now).unwrap() {
+            let _ = alice.receive("bob", &reply.payload, now).unwrap();
+        }
+        let read_packets = bob.mark_read("alice", now).unwrap();
+        assert_eq!(read_packets.len(), 1);
+        let read_inner: Value = serde_json::from_str(read_packets[0].direct.as_deref().unwrap()).unwrap();
+        assert_eq!(read_inner["type"], "read-through");
+        assert_eq!(read_inner["sequence"], 1);
+        assert!(bob.pending_offline_read_sequence("alice", now).unwrap().is_none());
+        let sync = alice.sync_request("bob").unwrap().unwrap();
+        let sync_replies = bob.receive("alice", &sync.payload, now).unwrap();
+        assert!(sync_replies.iter().any(|packet| {
+            serde_json::from_str::<Value>(packet.direct.as_deref().unwrap())
+                .is_ok_and(|inner| inner["type"] == "read-through" && inner["sequence"] == 1)
+        }));
+    }
+
+    #[test]
+    fn transport_unavailable_marks_download_failed_not_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let mut alice = ChatEngine::new(
+            "alice".into(),
+            ChatIdentity::generate(),
+            ChatStore::open(&root.path().join("alice.sqlite")).unwrap(),
+        );
+        let mut bob = ChatEngine::new(
+            "bob".into(),
+            ChatIdentity::generate(),
+            ChatStore::open(&root.path().join("bob.sqlite")).unwrap(),
+        );
+        alice.set_friends(["bob".into()]);
+        bob.set_friends(["alice".into()]);
+        alice.set_file_root(&root.path().join("alice-cache")).unwrap();
+        bob.set_file_root(&root.path().join("bob-cache")).unwrap();
+        let now = EPOCH_TEST_MS * 3;
+        let open = alice.open("bob").unwrap();
+        for reply in bob.receive("alice", &open.payload, now).unwrap() {
+            let _ = alice.receive("bob", &reply.payload, now).unwrap();
+        }
+        let source = root.path().join("doc.bin");
+        std::fs::write(&source, b"binary").unwrap();
+        let staged = alice
+            .file_broker()
+            .unwrap()
+            .stage_cancellable(&source, &CancellationToken::new())
+            .unwrap();
+        let packets = alice.send_file("bob", staged.info().clone(), now).unwrap();
+        staged.commit();
+        for packet in packets {
+            let _ = bob.receive("alice", &packet.payload, now).unwrap();
+        }
+        let id = bob.messages("alice", now).unwrap()[0].id.clone();
+        let _ = bob.request_file("alice", &id, now).unwrap();
+        let unavailable = alice.transport_unavailable("bob", &id).unwrap();
+        bob.receive("alice", &unavailable.payload, now + 1).unwrap();
+        let file = bob.messages("alice", now + 1).unwrap().remove(0).file.unwrap();
+        assert_eq!(file["transferState"], "failed");
+    }
+
+    #[test]
+    fn sync_request_recovers_dropped_message_with_colliding_sequence() {
+        let root = tempfile::tempdir().unwrap();
+        let mut alice = ChatEngine::new(
+            "alice".into(),
+            ChatIdentity::generate(),
+            ChatStore::open(&root.path().join("alice.sqlite")).unwrap(),
+        );
+        let mut bob = ChatEngine::new(
+            "bob".into(),
+            ChatIdentity::generate(),
+            ChatStore::open(&root.path().join("bob.sqlite")).unwrap(),
+        );
+        alice.set_friends(["bob".into()]);
+        bob.set_friends(["alice".into()]);
+        let now = EPOCH_TEST_MS * 3;
+        let open = alice.open("bob").unwrap();
+        for reply in bob.receive("alice", &open.payload, now).unwrap() {
+            let _ = alice.receive("bob", &reply.payload, now).unwrap();
+        }
+        alice.store.save(&ChatMessage {
+            id: "a1000000000000000000000000000001".into(),
+            owner_id: "alice".into(),
+            conversation_id: "bob".into(),
+            sender_id: "alice".into(),
+            target_id: "bob".into(),
+            kind: "text".into(),
+            text: "alice seq 1".into(),
+            created_at: now,
+            sequence: 1,
+            delivery: "delivered".into(),
+            file: None,
+        }, now).unwrap();
+        bob.store.save(&ChatMessage {
+            id: "b1000000000000000000000000000001".into(),
+            owner_id: "bob".into(),
+            conversation_id: "alice".into(),
+            sender_id: "bob".into(),
+            target_id: "alice".into(),
+            kind: "text".into(),
+            text: "bob dropped seq 1".into(),
+            created_at: now,
+            sequence: 1,
+            delivery: "sent".into(),
+            file: None,
+        }, now).unwrap();
+        bob.store.save(&ChatMessage {
+            id: "b2000000000000000000000000000002".into(),
+            owner_id: "bob".into(),
+            conversation_id: "alice".into(),
+            sender_id: "bob".into(),
+            target_id: "alice".into(),
+            kind: "text".into(),
+            text: "bob seq 2".into(),
+            created_at: now + 1,
+            sequence: 2,
+            delivery: "delivered".into(),
+            file: None,
+        }, now + 1).unwrap();
+        alice.store.save(&ChatMessage {
+            id: "b2000000000000000000000000000002".into(),
+            owner_id: "alice".into(),
+            conversation_id: "bob".into(),
+            sender_id: "bob".into(),
+            target_id: "alice".into(),
+            kind: "text".into(),
+            text: "bob seq 2".into(),
+            created_at: now + 1,
+            sequence: 2,
+            delivery: "delivered".into(),
+            file: None,
+        }, now + 1).unwrap();
+        let sync = bob.sync_request("alice").unwrap().unwrap();
+        let state = alice.receive("bob", &sync.payload, now + 2).unwrap();
+        let replies = bob.receive("alice", &state[0].payload, now + 2).unwrap();
+        let resent_ids: Vec<String> = replies
+            .iter()
+            .filter_map(|packet| serde_json::from_str::<Value>(packet.direct.as_deref().unwrap()).ok())
+            .filter(|inner| inner["type"] == "sync-messages")
+            .flat_map(|inner| {
+                inner["messages"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|msg| msg["id"].as_str().map(str::to_owned))
+            })
+            .collect();
+        assert_eq!(resent_ids, vec!["b1000000000000000000000000000001".to_string()]);
+        for packet in replies {
+            for ack in alice.receive("bob", &packet.payload, now + 2).unwrap() {
+                let _ = bob.receive("alice", &ack.payload, now + 2).unwrap();
+            }
+        }
+        assert!(alice
+            .messages("bob", now + 2)
+            .unwrap()
+            .iter()
+            .any(|message| message.id == "b1000000000000000000000000000001"));
+        assert_eq!(
+            bob.messages("alice", now + 2)
+                .unwrap()
+                .iter()
+                .find(|message| message.id == "b1000000000000000000000000000001")
+                .unwrap()
+                .delivery,
+            "delivered"
+        );
     }
 }

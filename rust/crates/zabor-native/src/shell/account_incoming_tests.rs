@@ -418,9 +418,9 @@ async fn read_query_pair() -> (Hub, Client, Client) {
         .await
         .unwrap();
     alice
-        .view(|view| view.connected && view.route == "unknown")
+        .view(|view| view.connected && view.route == "p2p")
         .await;
-    bob.view(|view| view.connected && view.route == "unknown")
+    bob.view(|view| view.connected && view.route == "p2p")
         .await;
     (hub, alice, bob)
 }
@@ -521,7 +521,7 @@ async fn retired_original_query_returns_current_local_read_without_reusing_old_n
                 if observed
                     .borrow_and_update()
                     .as_ref()
-                    .is_some_and(|view| !view.connected || view.route != "unknown")
+                    .is_some_and(|view| !view.connected || view.route != "p2p")
                 {
                     break;
                 }
@@ -543,7 +543,7 @@ async fn retired_original_query_returns_current_local_read_without_reusing_old_n
     hub.finish().await;
     assert!(retired.is_ok() && preserved);
     assert!(
-        matches!(terminal, Ok(Ok(Outcome::Chat(ChatResult::View(view)))) if view.owner == "bob" && view.peer == "alice" && (!view.connected || view.route != "unknown"))
+        matches!(terminal, Ok(Ok(Outcome::Chat(ChatResult::View(view)))) if view.owner == "bob" && view.peer == "alice" && (!view.connected || view.route != "p2p"))
     );
 }
 
@@ -984,7 +984,7 @@ async fn dropped_or_timed_out_read_observer_keeps_one_original_query_until_exact
         assert!(matches!(successor, Ok(Err(Error::Busy))));
         assert!(preserved && joined.is_ok());
         assert!(
-            matches!(fresh, Ok(Outcome::Chat(ChatResult::View(view))) if view.owner == "bob" && view.peer == "alice" && view.connected && view.route == "unknown")
+            matches!(fresh, Ok(Outcome::Chat(ChatResult::View(view))) if view.owner == "bob" && view.peer == "alice" && view.connected && view.route == "p2p")
         );
     }
 }
@@ -1613,7 +1613,7 @@ async fn two_original_applications_request_receive_and_save_native_grant_over_ac
     );
     drop(store);
     assert!(
-        matches!(bob.application.account(Operation::Files(FileAction::Clear { peer: "alice".into(), id })).await, Ok(Outcome::Chat(ChatResult::View(view))) if view.messages[0].file.as_ref().unwrap().transfer_state == "deleted")
+        matches!(bob.application.account(Operation::Files(FileAction::Clear { peer: "alice".into(), id })).await, Ok(Outcome::Chat(ChatResult::View(view))) if view.messages[0].file.as_ref().is_some_and(|file| file.transfer_state == "missing" && file.stored_name.is_none() && file.saved_path.is_some() && file.cache_cleared))
     );
     assert_eq!(std::fs::read(target).unwrap(), bytes);
     alice.finish().await;
@@ -1639,9 +1639,9 @@ async fn two_original_applications_open_both_chat_views_without_replacing_pendin
         .await
         .unwrap();
     alice
-        .view(|view| view.connected && view.route == "unknown")
+        .view(|view| view.connected && view.route == "p2p")
         .await;
-    bob.view(|view| view.connected && view.route == "unknown")
+    bob.view(|view| view.connected && view.route == "p2p")
         .await;
     alice
         .application
@@ -1926,11 +1926,11 @@ async fn two_original_applications_retry_partial_incoming_cancellation_and_save_
             .unwrap();
         alice
             .view_in_phase("sender-direct-connection", |view| {
-                view.connected && view.route == "unknown"
+                view.connected && view.route == "p2p"
             })
             .await?;
         bob.view_in_phase("receiver-direct-connection", |view| {
-            view.connected && view.route == "unknown"
+            view.connected && view.route == "p2p"
         })
         .await?;
         let source = alice.root.path().join("owned-retry-source.bin");

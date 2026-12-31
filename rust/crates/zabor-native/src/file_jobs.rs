@@ -663,7 +663,7 @@ impl FileJobs {
                     .is_some_and(|started| started.elapsed() >= Duration::from_secs(30))
                 {
                     self.pending.remove(&key);
-                    if let Ok(packet) = engine.unavailable(&peer, &id) {
+                    if let Ok(packet) = engine.transport_unavailable(&peer, &id) {
                         packets.push(packet);
                     }
                 }

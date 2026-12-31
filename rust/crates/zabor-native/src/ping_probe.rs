@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PingStatus {
@@ -34,6 +35,82 @@ impl Default for PingSnapshot {
 
 const LOSS_WINDOW: usize = 5;
 const MEDIAN_WINDOW: usize = 3;
+pub const PING_DEGRADED_MS: u32 = 250;
+
+#[derive(Default)]
+pub struct PingDiagTracker {
+    degraded: bool,
+    degraded_started_at: Option<Instant>,
+    peak_ms: u32,
+    consecutive_timeouts: u32,
+    total_timeouts: u32,
+    high_samples: u32,
+}
+
+impl PingDiagTracker {
+    pub fn record(&mut self, sample: Option<u32>, now: Instant) -> Option<(&'static str, String)> {
+        match sample {
+            Some(raw_ms) => {
+                let ms = raw_ms.min(60_000);
+                self.consecutive_timeouts = 0;
+                if ms >= PING_DEGRADED_MS {
+                    self.high_samples = self.high_samples.saturating_add(1);
+                    self.peak_ms = self.peak_ms.max(ms);
+                    if !self.degraded {
+                        self.degraded = true;
+                        self.degraded_started_at = Some(now);
+                        return Some(("ping_degraded", format!("ms={ms}")));
+                    }
+                    None
+                } else if self.degraded {
+                    let duration_s = self
+                        .degraded_started_at
+                        .map_or(0, |started| now.saturating_duration_since(started).as_secs());
+                    let peak_ms = self.peak_ms;
+                    let timeouts = self.total_timeouts;
+                    let high = self.high_samples;
+                    self.reset();
+                    Some((
+                        "ping_recovered",
+                        format!("duration_s={duration_s} peak_ms={peak_ms} timeouts={timeouts} high={high}"),
+                    ))
+                } else {
+                    None
+                }
+            }
+            None => {
+                self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+                self.total_timeouts = self.total_timeouts.saturating_add(1);
+                if !self.degraded {
+                    self.degraded = true;
+                    self.degraded_started_at = Some(now);
+                }
+                if self.consecutive_timeouts == 1
+                    || self.consecutive_timeouts == 3
+                    || self.consecutive_timeouts % 10 == 0
+                {
+                    return Some((
+                        "ping_timeout",
+                        format!(
+                            "consecutive={} total={}",
+                            self.consecutive_timeouts, self.total_timeouts
+                        ),
+                    ));
+                }
+                None
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.degraded = false;
+        self.degraded_started_at = None;
+        self.peak_ms = 0;
+        self.consecutive_timeouts = 0;
+        self.total_timeouts = 0;
+        self.high_samples = 0;
+    }
+}
 
 #[derive(Default)]
 pub struct PingProbe {
@@ -190,5 +267,35 @@ mod tests {
         assert_eq!(media.media_ms, Some(22));
         assert_eq!(media.loss_pct, 3);
         assert_eq!(media.jitter_ms, 4);
+    }
+
+    #[test]
+    fn ping_diag_tracker_emits_only_anomalies_and_transitions() {
+        let mut tracker = PingDiagTracker::default();
+        let start = Instant::now();
+        assert!(tracker.record(Some(32), start).is_none());
+        assert!(tracker.record(Some(140), start + std::time::Duration::from_secs(2)).is_none());
+        assert_eq!(
+            tracker.record(Some(320), start + std::time::Duration::from_secs(4)),
+            Some(("ping_degraded", "ms=320".to_owned()))
+        );
+        assert!(tracker.record(Some(410), start + std::time::Duration::from_secs(6)).is_none());
+        assert_eq!(
+            tracker.record(None, start + std::time::Duration::from_secs(8)),
+            Some(("ping_timeout", "consecutive=1 total=1".to_owned()))
+        );
+        assert!(tracker.record(None, start + std::time::Duration::from_secs(10)).is_none());
+        assert_eq!(
+            tracker.record(None, start + std::time::Duration::from_secs(12)),
+            Some(("ping_timeout", "consecutive=3 total=3".to_owned()))
+        );
+        assert_eq!(
+            tracker.record(Some(48), start + std::time::Duration::from_secs(14)),
+            Some((
+                "ping_recovered",
+                "duration_s=10 peak_ms=410 timeouts=3 high=2".to_owned()
+            ))
+        );
+        assert!(tracker.record(Some(40), start + std::time::Duration::from_secs(16)).is_none());
     }
 }

@@ -18,7 +18,7 @@ impl core::fmt::Display for DenoiserError {
 
 impl std::error::Error for DenoiserError {}
 
-pub trait VoiceDenoiser {
+pub trait VoiceDenoiser: Send {
     fn process_frame(
         &mut self,
         input: &[f32; FRAME_LEN],
@@ -182,6 +182,7 @@ const MODEL_PREGAIN_PEAK_CEIL: f64 = 0.70;
 const MODEL_PREGAIN_MAX: f64 = 8.0;
 const MODEL_PREGAIN_MIN_SPEECH_RMS: f64 = 0.006;
 const MODEL_PREGAIN_SLEW: f64 = 1.029_200_5;
+const MODEL_PREGAIN_DROP_SLEW: f64 = 0.794_328_2;
 
 pub struct CausalHqPipeline {
     dc: DcBlocker,
@@ -204,6 +205,7 @@ pub struct CausalHqPipeline {
     model_speech_frames: u32,
     model_target_gain: f64,
     model_applied_gain: f64,
+    last_out_inv_gain: f32,
     model_gain_delay: [f32; 4],
     model_analysis_delay: [[f32; FRAME_LEN]; 4],
     model_gain_idx: usize,
@@ -232,7 +234,10 @@ impl CausalHqPipeline {
             speech_gate: None,
             expander,
             agc: MakeupAgc::new(SAMPLE_RATE),
-            limiter: SoftLimiter::default(),
+            limiter: SoftLimiter {
+                knee: 0.95,
+                ceiling: 0.995,
+            },
             bypass: UllConditioner::new(SAMPLE_RATE),
             crossfader: Crossfader::new(FRAME_LEN),
             expander_enabled,
@@ -244,6 +249,7 @@ impl CausalHqPipeline {
             model_speech_frames: 0,
             model_target_gain: 1.0,
             model_applied_gain: 1.0,
+            last_out_inv_gain: 1.0,
             model_gain_delay: [1.0; 4],
             model_analysis_delay: [[0.0; FRAME_LEN]; 4],
             model_gain_idx: 0,
@@ -271,6 +277,10 @@ impl CausalHqPipeline {
     pub fn set_flags(&mut self, expander_enabled: bool, agc_enabled: bool) {
         self.expander_enabled = expander_enabled;
         self.agc_enabled = agc_enabled;
+    }
+
+    pub fn set_output_gain(&mut self, gain: f32) {
+        self.agc.set_downstream_gain(gain);
     }
 
     pub fn algorithmic_delay_samples(&self) -> usize {
@@ -302,6 +312,14 @@ impl CausalHqPipeline {
     }
 
     pub fn reset(&mut self) -> Result<(), DenoiserError> {
+        self.reset_inner(true)
+    }
+
+    pub fn reset_keep_calibration(&mut self) -> Result<(), DenoiserError> {
+        self.reset_inner(false)
+    }
+
+    fn reset_inner(&mut self, reset_agc: bool) -> Result<(), DenoiserError> {
         self.dc.reset();
         self.hpf.reset();
         self.notch.reset();
@@ -311,7 +329,9 @@ impl CausalHqPipeline {
             gate.reset();
         }
         self.expander.reset();
-        self.agc.reset();
+        if reset_agc {
+            self.agc.reset();
+        }
         self.bypass.reset();
         self.crossfader.reset();
         self.in_fallback = false;
@@ -321,6 +341,7 @@ impl CausalHqPipeline {
         self.model_speech_frames = 0;
         self.model_target_gain = 1.0;
         self.model_applied_gain = 1.0;
+        self.last_out_inv_gain = 1.0;
         self.model_gain_delay = [1.0; 4];
         for buf in &mut self.model_analysis_delay {
             buf.fill(0.0);
@@ -332,6 +353,22 @@ impl CausalHqPipeline {
         Ok(())
     }
 
+    pub fn agc_gain_db(&self) -> f32 {
+        self.agc.gain_db()
+    }
+
+    pub fn is_agc_calibrated(&self) -> bool {
+        self.agc.is_calibrated()
+    }
+
+    pub fn apply_saved_agc_calibration(&mut self, gain_db: f32) {
+        self.agc.apply_saved_calibration(gain_db);
+    }
+
+    pub fn reset_agc(&mut self) {
+        self.agc.reset();
+    }
+
     pub fn process_frame(
         &mut self,
         input: &[f32; FRAME_LEN],
@@ -339,10 +376,8 @@ impl CausalHqPipeline {
     ) -> Result<bool, DenoiserError> {
         self.scratch.copy_from_slice(input);
         self.dc.process_slice(&mut self.scratch);
-        self.hpf.process_slice(&mut self.scratch);
         self.notch.process_block(&mut self.scratch);
-        self.bypass_buf.copy_from_slice(input);
-        self.bypass.process_slice(&mut self.bypass_buf);
+        self.hpf.process_slice(&mut self.scratch);
         let delay_frames = (self.denoiser.algorithmic_delay_samples() / FRAME_LEN).min(3);
         let use_model_pregain = self.expander_enabled && self.denoiser.name() != "null";
         let applied_gain = if use_model_pregain {
@@ -395,10 +430,16 @@ impl CausalHqPipeline {
             } else {
                 MODEL_PREGAIN_MAX
             };
-            self.model_applied_gain = next_gain.min(peak_cap);
+            let min_drop = (self.model_applied_gain * MODEL_PREGAIN_DROP_SLEW).max(1.0);
+            let desired = next_gain.min(peak_cap);
+            self.model_applied_gain = desired.max(min_drop).min(next_gain);
             let g = self.model_applied_gain as f32;
+            let pre_limiter = SoftLimiter {
+                knee: 0.92,
+                ceiling: 0.99,
+            };
             for (dst, &src) in self.model_in.iter_mut().zip(self.scratch.iter()) {
-                *dst = (src * g).clamp(-0.99, 0.99);
+                *dst = pre_limiter.process_sample(src * g);
             }
             g
         } else {
@@ -424,16 +465,26 @@ impl CausalHqPipeline {
                     self.in_fallback = true;
                     self.crossfader.trigger();
                 }
+                self.bypass_buf.copy_from_slice(input);
+                self.bypass.process_slice(&mut self.bypass_buf);
                 output.copy_from_slice(&self.bypass_buf);
                 true
             }
         };
         if !fell_back {
-            if use_model_pregain && out_gain > 1.0001 {
-                let inv = 1.0 / out_gain;
-                for s in output.iter_mut() {
-                    *s *= inv;
+            if use_model_pregain {
+                let target_inv = 1.0 / out_gain;
+                let start_inv = self.last_out_inv_gain;
+                if (start_inv - 1.0).abs() > 1e-4 || (target_inv - 1.0).abs() > 1e-4 {
+                    let denom = FRAME_LEN as f32;
+                    for (i, s) in output.iter_mut().enumerate() {
+                        let t = (i + 1) as f32 / denom;
+                        *s *= start_inv + (target_inv - start_inv) * t;
+                    }
                 }
+                self.last_out_inv_gain = target_inv;
+            } else {
+                self.last_out_inv_gain = 1.0;
             }
             #[cfg(feature = "neural")]
             let has_speech_gate = self.speech_gate.is_some();
@@ -448,16 +499,16 @@ impl CausalHqPipeline {
                     }
                 }
             } else {
+                if self.expander_enabled {
+                    self.expander.process_block(output);
+                }
                 let speech_active = if self.expander_enabled {
-                    self.expander.detect_speech(output)
+                    self.expander.is_speech_active()
                 } else {
                     true
                 };
                 if self.agc_enabled {
                     self.agc.process_block(output, speech_active);
-                }
-                if self.expander_enabled {
-                    self.expander.process_block(output);
                 }
             }
             self.limiter.process_slice(output);
@@ -466,6 +517,8 @@ impl CausalHqPipeline {
             if fell_back {
                 self.crossfader.mix_in_place(&self.scratch, output);
             } else {
+                self.bypass_buf.copy_from_slice(input);
+                self.bypass.process_slice(&mut self.bypass_buf);
                 self.crossfader.mix_in_place(&self.bypass_buf, output);
             }
         }
